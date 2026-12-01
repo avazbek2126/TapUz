@@ -1,0 +1,234 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --font-display: 'Outfit', 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #040303;
+    color: #ffffff;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Signature molten-gold dark obsidian card surfaces matching reference */
+.tapuz-card {
+  position: relative;
+  background: linear-gradient(155deg, rgba(24, 15, 8, 0.94) 0%, rgba(10, 7, 5, 0.97) 55%, rgba(18, 10, 5, 0.95) 100%);
+  border: 1px solid rgba(255, 145, 25, 0.48);
+  box-shadow:
+    0 0 18px -4px rgba(255, 120, 0, 0.28),
+    inset 0 1px 0 rgba(255, 206, 115, 0.24),
+    inset 0 -1px 10px rgba(255, 105, 0, 0.08);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.tapuz-card:hover {
+  border-color: rgba(255, 175, 55, 0.72);
+  box-shadow:
+    0 0 22px -3px rgba(255, 130, 0, 0.38),
+    inset 0 1px 0 rgba(255, 220, 140, 0.34),
+    inset 0 -1px 12px rgba(255, 115, 0, 0.14);
+}
+
+.tapuz-card:active {
+  transform: scale(0.985);
+}
+
+/* Left-lit glow variant (Balance card & left column cards) */
+.tapuz-card-left {
+  background: linear-gradient(115deg, rgba(46, 23, 6, 0.88) 0%, rgba(13, 9, 6, 0.96) 46%, rgba(9, 6, 5, 0.98) 100%);
+  border: 1px solid rgba(255, 142, 24, 0.54);
+  box-shadow:
+    -2px 0 18px -4px rgba(255, 125, 0, 0.35),
+    0 4px 16px rgba(0, 0, 0, 0.55),
+    inset 1px 1px 0 rgba(255, 210, 120, 0.25);
+}
+
+/* Right-lit glow variant (Energy card & right column cards) */
+.tapuz-card-right {
+  background: linear-gradient(245deg, rgba(46, 23, 6, 0.88) 0%, rgba(13, 9, 6, 0.96) 46%, rgba(9, 6, 5, 0.98) 100%);
+  border: 1px solid rgba(255, 142, 24, 0.54);
+  box-shadow:
+    2px 0 18px -4px rgba(255, 125, 0, 0.35),
+    0 4px 16px rgba(0, 0, 0, 0.55),
+    inset -1px 1px 0 rgba(255, 210, 120, 0.25);
+}
+
+/* Subtle horizontal split & next-level cards */
+.tapuz-card-wide {
+  background: linear-gradient(180deg, rgba(22, 13, 7, 0.92) 0%, rgba(10, 7, 5, 0.96) 100%);
+  border: 1px solid rgba(255, 138, 25, 0.42);
+  box-shadow:
+    0 0 18px -6px rgba(255, 118, 0, 0.28),
+    inset 0 1px 0 rgba(255, 200, 110, 0.18);
+}
+
+/* Subtle next-level strip */
+.tapuz-card-subtle {
+  background: linear-gradient(180deg, rgba(16, 11, 7, 0.9) 0%, rgba(9, 7, 6, 0.95) 100%);
+  border: 1px solid rgba(255, 140, 30, 0.26);
+  box-shadow: inset 0 1px 0 rgba(255, 195, 100, 0.12);
+}
+
+/* Energy & Level glowing bar */
+.gold-progress-fill {
+  background: linear-gradient(90deg, #ff6a00 0%, #ff9d14 55%, #ffd24d 100%);
+  box-shadow: 0 0 10px rgba(255, 145, 20, 0.65);
+}
+
+/* Glowing gold text */
+.text-gold-glow {
+  background: linear-gradient(180deg, #ffe37a 0%, #ffb224 55%, #ff7b00 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 10px rgba(255, 140, 0, 0.45));
+}
+
+/* Bottom dock glow */
+.tapuz-dock {
+  background: linear-gradient(180deg, rgba(20, 12, 7, 0.95) 0%, rgba(8, 5, 4, 0.98) 100%);
+  border: 1px solid rgba(255, 145, 30, 0.52);
+  box-shadow:
+    0 -4px 26px rgba(255, 115, 0, 0.2),
+    0 0 22px rgba(255, 110, 0, 0.24),
+    inset 0 1px 0 rgba(255, 210, 120, 0.26);
+}
+
+/* Active bottom nav orb glow */
+.tapuz-nav-active-pill {
+  background: radial-gradient(circle at 50% 45%, rgba(255, 130, 15, 0.32) 0%, rgba(160, 62, 5, 0.16) 62%, rgba(15, 8, 4, 0.7) 100%);
+  border: 1px solid rgba(255, 158, 40, 0.72);
+  box-shadow:
+    0 0 18px rgba(255, 125, 0, 0.42),
+    inset 0 1px 2px rgba(255, 224, 130, 0.35);
+}
+
+/* Floating +1 TapCoin animation (compositor-only) */
+@keyframes floatUpFade {
+  0% {
+    opacity: 0;
+    transform: translate3d(-50%, 0, 0) scale(0.82);
+  }
+  20% {
+    opacity: 1;
+    transform: translate3d(-50%, -16px, 0) scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-50%, -78px, 0) scale(0.95);
+  }
+}
+
+.animate-float-up {
+  animation: floatUpFade 600ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Subtle orbital ring breathe (opacity-only, zero filter repaints) */
+@keyframes orbitPulse {
+  0%, 100% {
+    opacity: 0.82;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.animate-orbit-pulse {
+  animation: orbitPulse 3.6s ease-in-out infinite;
+}
+
+/* Slow futuristic concentric ring rotation (compositor-only) */
+@keyframes ringSpinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ringSpinReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+.animate-ring-spin-slow {
+  animation: ringSpinSlow 24s linear infinite;
+  will-change: transform;
+}
+
+.animate-ring-spin-reverse {
+  animation: ringSpinReverse 34s linear infinite;
+  will-change: transform;
+}
+
+/* Soft neon core halo breathe (compositor-only) */
+@keyframes neonBreathe {
+  0%, 100% {
+    opacity: 0.78;
+    transform: scale3d(0.985, 0.985, 1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale3d(1.025, 1.025, 1);
+  }
+}
+
+.animate-neon-breathe {
+  animation: neonBreathe 4.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Shockwave ring on tap (compositor-only) */
+@keyframes tapRipple {
+  0% {
+    opacity: 0.75;
+    transform: scale3d(0.86, 0.86, 1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale3d(1.24, 1.24, 1);
+  }
+}
+
+.animate-tap-ripple {
+  animation: tapRipple 320ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Hide scrollbars nicely */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-orbit-pulse,
+  .animate-ring-spin-slow,
+  .animate-ring-spin-reverse,
+  .animate-neon-breathe,
+  .animate-float-up,
+  .animate-tap-ripple {
+    animation: none;
+  }
+}
