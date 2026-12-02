@@ -213,16 +213,6 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
     });
   };
 
-  const openTasksManager = (openCreateForm = false) => {
-    setSection('tasks');
-    if (openCreateForm) {
-      setTaskCreateTrigger((n) => n + 1);
-    }
-    window.requestAnimationFrame(() => {
-      sectionAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
-  };
-
   const handleSetupWebhook = async () => {
     if (!adminToken || webhookBusy) return;
     setWebhookBusy(true);
@@ -538,60 +528,6 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
                         <span>{tasksOverview?.summary.totalTasks ?? 0} jami</span>
                         <span aria-hidden="true"> · </span>
                         <span>{tasksOverview?.summary.totalCompletions ?? 0} bajarilgan</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {section === 'tasks' && (
-                    <span className="text-[11px] font-semibold text-amber-300 shrink-0 pt-1">
-                      Ochiq
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openTasksManager(false)}
-                    className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98] transition-transform whitespace-nowrap border ${
-                      section === 'tasks'
-                        ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
-                        : 'bg-[#1B120B] border-amber-500/35 text-amber-300 hover:bg-amber-500/10'
-                    }`}
-                  >
-                    <span>Boshqarish</span>
-                    <ChevronRight className="w-4 h-4 shrink-0" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openTasksManager(true)}
-                    className="min-h-[44px] px-3 rounded-xl bg-gradient-to-r from-amber-400 via-amber-500 to-orange-500 text-black font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98] transition-transform whitespace-nowrap"
-                  >
-                    <Plus className="w-4 h-4 shrink-0" />
-                    <span>Yangi vazifa</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* TOP QUICK-ACCESS SUMMARY CARD: VAZIFALAR BOSHQARUVI */}
-              <div className="rounded-[20px] p-4 bg-[#140D08] border border-amber-500/40 space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center shrink-0">
-                      <ClipboardCheck className="w-5 h-5 text-amber-400" />
-                    </div>
-                    <div className="min-w-0">
-                      <h4 className="font-display text-[15px] font-bold text-white leading-tight">
-                        Vazifalar boshqaruvi
-                      </h4>
-                      <div className="text-[11.5px] text-stone-400 mt-0.5 tabular-nums">
-                        <span className="text-emerald-400 font-semibold">
-                          {tasksOverview?.summary.activeTasks ?? 0} faol
-                        </span>
-                        <span aria-hidden="true"> · </span>
-                        <span>{tasksOverview?.summary.totalTasks ?? 0} jami</span>
-                        <span aria-hidden="true"> · </span>
-                        <span>{tasksOverview?.summary.totalCompletions ?? 0} bajarildi</span>
                       </div>
                     </div>
                   </div>

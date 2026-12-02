@@ -962,13 +962,19 @@ export async function claimDynamicTaskReward(params: {
       };
     }
 
-    const membership = await verifyTelegramChannelMembership({
-      botToken: params.botToken,
-      chatIdentifier: task.telegramTarget,
-      telegramUserId: userPre.telegramId,
-    });
+    const membership = await verifyTelegramChannelMembership(
+      params.botToken,
+      task.telegramTarget,
+      userPre.telegramId,
+    );
     if (!membership.ok) {
-      return { ok: false, status: membership.status, error: membership.error };
+      const httpStatus =
+        membership.reason === 'not_member'
+          ? 400
+          : membership.reason === 'bot_not_configured'
+            ? 503
+            : 422;
+      return { ok: false, status: httpStatus, error: membership.error };
     }
   }
 
