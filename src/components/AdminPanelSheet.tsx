@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
+  BarChart3,
+  Bell,
   CheckCircle2,
   ChevronRight,
   ClipboardCheck,
@@ -20,14 +22,18 @@ import {
 } from 'lucide-react';
 import { formatUzNumber } from '../data/gameData';
 import {
+  AdminFraudCasesOverviewResponse,
   AdminOverviewResponse,
   AdminSponsorsOverviewResponse,
+  AdminStatisticsResponse,
   AdminTasksOverviewResponse,
   AdminUserRecord,
   AdminUserRewardsListResponse,
   dismissFlaggedUser,
+  fetchAdminFraudCases,
   fetchAdminOverview,
   fetchAdminSponsors,
+  fetchAdminStatistics,
   fetchAdminTasks,
   fetchAdminUserRewards,
   fetchTelegramBotStatus,
@@ -40,7 +46,10 @@ import {
   suspendUser,
   TelegramWebhookStatus,
 } from '../services/api';
+import { AdminFraudSection } from './AdminFraudSection';
+import { AdminNotificationsSection } from './AdminNotificationsSection';
 import { AdminSponsorsSection } from './AdminSponsorsSection';
+import { AdminStatisticsSection } from './AdminStatisticsSection';
 import { AdminTasksSection } from './AdminTasksSection';
 import { AdminUserRewardsSection } from './AdminUserRewardsSection';
 
@@ -88,6 +97,11 @@ const ACTION_LABELS_UZ: Record<string, string> = {
   TASK_ARCHIVED: 'Vazifa arxivlandi',
   TASK_RESTORED: 'Vazifa arxivdan tiklandi',
   TASK_REORDERED: 'Vazifalar tartibi yangilandi',
+  ADMIN_NOTIFICATION_SENT: 'Telegram bildirishnoma yuborildi',
+  FRAUD_CASE_REVIEWED: "Anti-fraud holati ko'rib chiqildi",
+  FRAUD_FALSE_POSITIVE_DISMISSED: 'Soxta signal bekor qilindi',
+  USER_REWARD_RESTRICTED: 'Mukofot olish vaqtincha cheklandi',
+  USER_ACCESS_RESTORED: 'Foydalanuvchi ruxsati tiklandi',
 };
 
 export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
@@ -104,14 +118,21 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
 
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
+  const [statistics, setStatistics] = useState<AdminStatisticsResponse | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState<string | null>(null);
   const [sponsorsOverview, setSponsorsOverview] = useState<AdminSponsorsOverviewResponse | null>(null);
   const [tasksOverview, setTasksOverview] = useState<AdminTasksOverviewResponse | null>(null);
   const [rewardsOverview, setRewardsOverview] = useState<AdminUserRewardsListResponse | null>(null);
+  const [fraudOverview, setFraudOverview] = useState<AdminFraudCasesOverviewResponse | null>(null);
+  const [fraudLoading, setFraudLoading] = useState(false);
   const [botStatus, setBotStatus] = useState<TelegramWebhookStatus | null>(null);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
-  const [section, setSection] = useState<'users' | 'tasks' | 'rewards' | 'sponsors' | 'logs'>('users');
+  const [section, setSection] = useState<
+    'stats' | 'notifications' | 'fraud' | 'users' | 'tasks' | 'rewards' | 'sponsors' | 'logs'
+  >('users');
   const [sponsorCreateTrigger, setSponsorCreateTrigger] = useState(0);
   const [taskCreateTrigger, setTaskCreateTrigger] = useState(0);
   const [filter, setFilter] = useState<FilterKey>('flagged');
@@ -124,22 +145,58 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
   const [confirmChecked, setConfirmChecked] = useState(false);
   const [actionNote, setActionNote] = useState('');
 
+  const loadStatistics = useCallback(
+    async (token: string) => {
+      setStatsLoading(true);
+      setStatsError(null);
+      try {
+        const statsData = await fetchAdminStatistics(token);
+        setStatistics(statsData);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Failed to load statistics from server';
+        if (msg.includes('ruxsat') || msg.includes('403')) {
+          onSetAdminToken(null);
+        }
+        setStatsError(msg);
+      } finally {
+        setStatsLoading(false);
+      }
+    },
+    [onSetAdminToken],
+  );
+
+  const loadFraudCases = useCallback(async (token: string) => {
+    setFraudLoading(true);
+    try {
+      const data = await fetchAdminFraudCases(token);
+      setFraudOverview(data);
+    } catch {
+      // ignore transient error
+    } finally {
+      setFraudLoading(false);
+    }
+  }, []);
+
   const loadOverview = useCallback(
     async (token: string) => {
       setLoading(true);
       try {
-        const [data, tgStatus, sponsorData, rewardsData, tasksData] = await Promise.all([
+        const [data, tgStatus, sponsorData, rewardsData, tasksData, fraudData] = await Promise.all([
           fetchAdminOverview(token),
           fetchTelegramBotStatus(token).catch(() => null),
           fetchAdminSponsors(token).catch(() => null),
           fetchAdminUserRewards(token).catch(() => null),
           fetchAdminTasks(token).catch(() => null),
+          fetchAdminFraudCases(token).catch(() => null),
+          loadStatistics(token),
         ]);
         setOverview(data);
         setBotStatus(tgStatus);
         setSponsorsOverview(sponsorData);
         setRewardsOverview(rewardsData);
         setTasksOverview(tasksData);
+        if (fraudData) setFraudOverview(fraudData);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Admin ma'lumotlarini yuklashda xatolik";
         if (msg.includes('ruxsat') || msg.includes('403')) {
@@ -150,7 +207,7 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
         setLoading(false);
       }
     },
-    [onSetAdminToken],
+    [loadStatistics, onSetAdminToken],
   );
 
   const handleTelegramAdminLogin = useCallback(async () => {
@@ -208,6 +265,33 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
 
   const openRewardsManager = () => {
     setSection('rewards');
+    window.requestAnimationFrame(() => {
+      sectionAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
+  const openStatisticsSection = () => {
+    setSection('stats');
+    if (adminToken && !statsLoading) {
+      loadStatistics(adminToken);
+    }
+    window.requestAnimationFrame(() => {
+      sectionAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
+  const openNotificationsSection = () => {
+    setSection('notifications');
+    window.requestAnimationFrame(() => {
+      sectionAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
+  const openFraudSection = () => {
+    setSection('fraud');
+    if (adminToken) {
+      void loadFraudCases(adminToken);
+    }
     window.requestAnimationFrame(() => {
       sectionAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
@@ -412,6 +496,100 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
             </div>
           ) : (
             <>
+              {/* TOP QUICK-ACCESS CARD: STATISTIKA */}
+              <div className="rounded-[20px] p-4 bg-[#150E09] border border-amber-500/45 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center shrink-0">
+                      <BarChart3 className="w-5 h-5 text-amber-400" />
+                    </div>
+                    <div className="min-w-0">
+                      <h4 className="font-display text-[15px] font-bold text-white leading-tight">
+                        Statistika
+                      </h4>
+                      <div className="text-[11.5px] text-stone-400 mt-0.5 tabular-nums">
+                        {statsLoading && !statistics ? (
+                          <span>Loading...</span>
+                        ) : statistics && statistics.totalRegisteredUsers !== null ? (
+                          <>
+                            <span className="text-amber-300 font-semibold">
+                              {formatUzNumber(statistics.totalRegisteredUsers)} users
+                            </span>
+                            <span aria-hidden="true"> · </span>
+                            <span>
+                              {statistics.newUsersToday !== null
+                                ? `${formatUzNumber(statistics.newUsersToday)} today`
+                                : 'Data unavailable'}
+                            </span>
+                          </>
+                        ) : (
+                          <span>Data unavailable</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {section === 'stats' && (
+                    <span className="text-[11px] font-semibold text-amber-300 shrink-0 pt-1">
+                      Ochiq
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={openStatisticsSection}
+                  className={`w-full min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98] transition-transform whitespace-nowrap border ${
+                    section === 'stats'
+                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                      : 'bg-[#1B120B] border-amber-500/35 text-amber-300 hover:bg-amber-500/10'
+                  }`}
+                >
+                  <BarChart3 className="w-4 h-4 shrink-0" />
+                  <span>Statistikani ko&apos;rish</span>
+                  <ChevronRight className="w-4 h-4 shrink-0" />
+                </button>
+              </div>
+
+              {/* TOP QUICK-ACCESS CARD: BILDIRISHNOMALAR (NOTIFICATIONS) */}
+              <div className="rounded-[20px] p-4 bg-[#150E09] border border-amber-500/45 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center shrink-0">
+                      <Bell className="w-5 h-5 text-amber-400" />
+                    </div>
+                    <div className="min-w-0">
+                      <h4 className="font-display text-[15px] font-bold text-white leading-tight">
+                        Bildirishnomalar
+                      </h4>
+                      <div className="text-[11.5px] text-stone-400 mt-0.5">
+                        Telegram xabar yuborish va avtomatik bildirishnomalar
+                      </div>
+                    </div>
+                  </div>
+
+                  {section === 'notifications' && (
+                    <span className="text-[11px] font-semibold text-amber-300 shrink-0 pt-1">
+                      Ochiq
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={openNotificationsSection}
+                  className={`w-full min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98] transition-transform whitespace-nowrap border ${
+                    section === 'notifications'
+                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                      : 'bg-[#1B120B] border-amber-500/35 text-amber-300 hover:bg-amber-500/10'
+                  }`}
+                >
+                  <Bell className="w-4 h-4 shrink-0" />
+                  <span>Xabar yuborish va tarix</span>
+                  <ChevronRight className="w-4 h-4 shrink-0" />
+                </button>
+              </div>
+
               {/* TOP QUICK-ACCESS CARD: FOYDALANUVCHINI MUKOFOTLASH */}
               <div className="rounded-[20px] p-4 bg-[#0E1320] border border-amber-500/45 space-y-3">
                 <div className="flex items-start justify-between gap-3">
@@ -563,6 +741,53 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
                 </div>
               </div>
 
+              {/* TOP QUICK-ACCESS CARD: ANTI-FRAUD NAZORATI */}
+              <div className="rounded-[20px] p-4 bg-[#170D09] border border-amber-500/45 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center shrink-0">
+                      <ShieldAlert className="w-5 h-5 text-amber-400" />
+                    </div>
+                    <div className="min-w-0">
+                      <h4 className="font-display text-[15px] font-bold text-white leading-tight">
+                        Anti-Fraud Nazorati
+                      </h4>
+                      <div className="text-[11.5px] text-stone-400 mt-0.5 tabular-nums">
+                        <span className="text-amber-300 font-semibold">
+                          {fraudOverview?.counts.pending ?? 0} kutilmoqda
+                        </span>
+                        <span aria-hidden="true"> · </span>
+                        <span className="text-rose-300">
+                          {fraudOverview?.counts.restricted ?? 0} cheklangan
+                        </span>
+                        <span aria-hidden="true"> · </span>
+                        <span>{fraudOverview?.counts.highRisk ?? 0} yuqori xavf</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {section === 'fraud' && (
+                    <span className="text-[11px] font-semibold text-amber-300 shrink-0 pt-1">
+                      Ochiq
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={openFraudSection}
+                  className={`w-full min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98] transition-transform whitespace-nowrap border ${
+                    section === 'fraud'
+                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                      : 'bg-[#1B120B] border-amber-500/35 text-amber-300 hover:bg-amber-500/10'
+                  }`}
+                >
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>Anti-Fraud panelini ochish</span>
+                  <ChevronRight className="w-4 h-4 shrink-0" />
+                </button>
+              </div>
+
               {/* SUMMARY COUNTERS */}
               <div className="grid grid-cols-4 gap-2">
                 <div className="rounded-2xl p-2.5 bg-[#130C08] border border-stone-800 text-center">
@@ -668,15 +893,39 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
                 </div>
               )}
 
-              {/* SUB-TABS: Users vs Vazifalar vs Mukofotlash vs Homiy kanallar vs Audit */}
+              {/* SUB-TABS */}
               <div
                 ref={sectionAnchorRef}
-                className="grid grid-cols-5 gap-1 p-1 rounded-2xl bg-[#150E09] border border-amber-500/20"
+                className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#150E09] border border-amber-500/20"
               >
                 <button
                   type="button"
+                  onClick={openStatisticsSection}
+                  className={`min-h-[44px] py-2 px-1.5 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+                    section === 'stats'
+                      ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
+                      : 'text-stone-400 hover:text-stone-200'
+                  }`}
+                >
+                  <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Statistika</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openNotificationsSection}
+                  className={`min-h-[44px] py-2 px-1.5 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+                    section === 'notifications'
+                      ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
+                      : 'text-stone-400 hover:text-stone-200'
+                  }`}
+                >
+                  <Bell className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Xabarlar</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSection('users')}
-                  className={`min-h-[44px] py-2 px-1 text-[10.5px] font-semibold rounded-xl cursor-pointer transition-colors whitespace-nowrap ${
+                  className={`min-h-[44px] py-2 px-1.5 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors whitespace-nowrap ${
                     section === 'users'
                       ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
                       : 'text-stone-400 hover:text-stone-200'
@@ -687,52 +936,106 @@ export const AdminPanelSheet: React.FC<AdminPanelSheetProps> = ({
                 <button
                   type="button"
                   onClick={() => setSection('tasks')}
-                  className={`min-h-[44px] py-2 px-1 text-[10.5px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-0.5 whitespace-nowrap ${
+                  className={`min-h-[44px] py-2 px-1.5 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                     section === 'tasks'
                       ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
                       : 'text-stone-400 hover:text-stone-200'
                   }`}
                 >
-                  <ClipboardCheck className="w-3 h-3 shrink-0" />
+                  <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">Vazifa</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setSection('rewards')}
-                  className={`min-h-[44px] py-2 px-1 text-[10.5px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-0.5 whitespace-nowrap ${
+                  className={`min-h-[44px] py-2 px-1.5 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                     section === 'rewards'
                       ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
                       : 'text-stone-400 hover:text-stone-200'
                   }`}
                 >
-                  <Award className="w-3 h-3 shrink-0" />
+                  <Award className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">Mukofot</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setSection('sponsors')}
-                  className={`min-h-[44px] py-2 px-1 text-[10.5px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-0.5 whitespace-nowrap ${
+                  className={`min-h-[44px] py-2 px-1.5 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                     section === 'sponsors'
                       ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
                       : 'text-stone-400 hover:text-stone-200'
                   }`}
                 >
-                  <Send className="w-3 h-3 shrink-0" />
+                  <Send className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">Homiy</span>
                 </button>
                 <button
                   type="button"
+                  onClick={openFraudSection}
+                  className={`min-h-[40px] py-1.5 px-2 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+                    section === 'fraud'
+                      ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
+                      : 'text-stone-400 hover:text-stone-200'
+                  }`}
+                >
+                  <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                  <span>Anti-Fraud</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSection('logs')}
-                  className={`min-h-[44px] py-2 px-1 text-[10.5px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-0.5 whitespace-nowrap ${
+                  className={`col-span-2 min-h-[40px] py-1.5 px-2 text-[11px] font-semibold rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                     section === 'logs'
                       ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
                       : 'text-stone-400 hover:text-stone-200'
                   }`}
                 >
-                  <ClipboardList className="w-3 h-3 shrink-0" />
-                  Audit
+                  <ClipboardList className="w-3.5 h-3.5 shrink-0" />
+                  <span>Audit jurnali</span>
                 </button>
               </div>
+
+              {/* SIMPLE ADMIN STATISTICS (Admin 1011130669 ONLY) */}
+              {section === 'stats' && (
+                <AdminStatisticsSection
+                  statistics={statistics}
+                  loading={statsLoading}
+                  error={statsError}
+                  onRefresh={() => {
+                    if (adminToken) {
+                      loadStatistics(adminToken);
+                    }
+                  }}
+                />
+              )}
+
+              {/* ADMIN NOTIFICATIONS CENTER (Admin 1011130669 ONLY) */}
+              {section === 'notifications' && (
+                <AdminNotificationsSection
+                  adminToken={adminToken}
+                  onNotify={onNotify}
+                  onCampaignCompleted={() => {
+                    loadOverview(adminToken);
+                  }}
+                />
+              )}
+
+              {/* ANTI-FRAUD & SUSPICIOUS ACTIVITY PANEL (Admin 1011130669 ONLY) */}
+              {section === 'fraud' && (
+                <AdminFraudSection
+                  adminToken={adminToken}
+                  fraudOverview={fraudOverview}
+                  loading={fraudLoading}
+                  auditBusy={busyAction}
+                  onRunAudit={handleRunAudit}
+                  onRefresh={() => loadFraudCases(adminToken)}
+                  onNotify={onNotify}
+                  onCasesChanged={() => {
+                    loadOverview(adminToken);
+                    onRefreshUserData();
+                  }}
+                />
+              )}
 
               {/* VAZIFALAR MANAGEMENT (Admin 1011130669 ONLY) */}
               {section === 'tasks' && (

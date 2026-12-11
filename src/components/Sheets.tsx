@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Flame,
   Gift,
+  RefreshCw,
   Send,
   Settings,
   ShieldAlert,
@@ -22,13 +23,16 @@ import {
   formatUzNumber,
   getDayDiff,
   getEffectiveDailyReward,
-  getLevelInfo,
   getLocalDateKey,
   getStreakMultiplier,
-  LEADERBOARD_PLAYERS,
 } from '../data/gameData';
-import { openTelegramChannelLink, UserSponsorChannel } from '../services/api';
+import {
+  openTelegramChannelLink,
+  RealLeaderboardResponse,
+  UserSponsorChannel,
+} from '../services/api';
 import { AppSettings, GameState, SheetId } from '../types';
+import { CoinHistorySection } from './CoinHistorySection';
 import { GlowingBoltIcon, GoldCoinIcon } from './Icons';
 
 function getTimeUntilMidnight(): string {
@@ -44,13 +48,21 @@ function getTimeUntilMidnight(): string {
 
 interface SheetsProps {
   activeSheet: SheetId;
+  userToken: string | null;
+  balanceRefreshSignal?: number;
   state: GameState;
   sponsorChannels: UserSponsorChannel[];
   sponsorsLoading: boolean;
   verifyingSponsorId: string | null;
+  leaderboardData: RealLeaderboardResponse | null;
+  leaderboardLoading: boolean;
+  leaderboardError: string | null;
+  leaderboardMode: 'monthly' | 'all';
   isTelegramAdmin: boolean;
   onClose: () => void;
   onOpenAdmin: () => void;
+  onChangeLeaderboardMode: (mode: 'monthly' | 'all') => void;
+  onRefreshLeaderboard: () => void;
   onClaimDaily: () => void;
   onVerifySponsor: (channel: UserSponsorChannel) => Promise<void>;
   onUseFreeRefill: () => void;
@@ -62,13 +74,21 @@ interface SheetsProps {
 
 export const Sheets: React.FC<SheetsProps> = ({
   activeSheet,
+  userToken,
+  balanceRefreshSignal = 0,
   state,
   sponsorChannels,
   sponsorsLoading,
   verifyingSponsorId,
+  leaderboardData,
+  leaderboardLoading,
+  leaderboardError,
+  leaderboardMode,
   isTelegramAdmin,
   onClose,
   onOpenAdmin,
+  onChangeLeaderboardMode,
+  onRefreshLeaderboard,
   onClaimDaily,
   onVerifySponsor,
   onUseFreeRefill,
@@ -77,7 +97,6 @@ export const Sheets: React.FC<SheetsProps> = ({
   onUpgradeRechargeSpeed,
   onToggleSetting,
 }) => {
-  const [leaderboardMode, setLeaderboardMode] = useState<'monthly' | 'all'>('monthly');
   const [countdown, setCountdown] = useState<string>(getTimeUntilMidnight);
 
   useEffect(() => {
@@ -127,7 +146,7 @@ export const Sheets: React.FC<SheetsProps> = ({
       case 'boosts':
         return { title: 'Energiya va kuchaytirish', icon: <Zap className="w-5 h-5 text-amber-400" /> };
       case 'balance':
-        return { title: 'TapCoin balansi', icon: <GoldCoinIcon size={22} /> };
+        return { title: 'Coin tarixi', icon: <GoldCoinIcon size={22} /> };
       case 'settings':
         return { title: 'Sozlamalar', icon: <Settings className="w-5 h-5 text-amber-400" /> };
       default:
@@ -137,25 +156,15 @@ export const Sheets: React.FC<SheetsProps> = ({
 
   const { title, icon } = renderTitle();
 
-  // Compute merged leaderboard including current user
-  const userLevel = getLevelInfo(state.balance).level;
-  const combinedLeaderboard = [
-    ...LEADERBOARD_PLAYERS,
-    {
-      id: 'current_user',
-      name: `${state.userName} (Siz)`,
-      username: '@sizning_hisob',
-      level: userLevel,
-      monthlyCoins: state.balance,
-      totalCoins: state.totalEarned,
-    },
-  ].sort((a, b) =>
-    leaderboardMode === 'monthly'
-      ? b.monthlyCoins - a.monthlyCoins
-      : b.totalCoins - a.totalCoins,
-  );
-
-  const userRank = combinedLeaderboard.findIndex((p) => p.id === 'current_user') + 1;
+  const realLeaderboardPlayers = leaderboardData?.players ?? [];
+  const currentLbUser = leaderboardData?.currentUser ?? null;
+  const currentUserPrimaryCoins = currentLbUser
+    ? leaderboardMode === 'monthly'
+      ? currentLbUser.monthlyCoins
+      : currentLbUser.totalCoins
+    : leaderboardMode === 'monthly'
+      ? state.balance
+      : state.totalEarned;
 
   return (
     <div
@@ -431,13 +440,13 @@ export const Sheets: React.FC<SheetsProps> = ({
             </>
           )}
 
-          {/* LEADERBOARD */}
+          {/* LEADERBOARD (100% Real Server PostgreSQL Players) */}
           {activeSheet === 'leaderboard' && (
             <>
               <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#150E09] border border-amber-500/20">
                 <button
                   type="button"
-                  onClick={() => setLeaderboardMode('monthly')}
+                  onClick={() => onChangeLeaderboardMode('monthly')}
                   className={`py-2 text-xs font-semibold rounded-xl cursor-pointer transition-colors ${
                     leaderboardMode === 'monthly'
                       ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
@@ -448,7 +457,7 @@ export const Sheets: React.FC<SheetsProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setLeaderboardMode('all')}
+                  onClick={() => onChangeLeaderboardMode('all')}
                   className={`py-2 text-xs font-semibold rounded-xl cursor-pointer transition-colors ${
                     leaderboardMode === 'all'
                       ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
@@ -459,63 +468,149 @@ export const Sheets: React.FC<SheetsProps> = ({
                 </button>
               </div>
 
-              <div className="tapuz-card rounded-[16px] px-3.5 py-2.5 flex items-center justify-between">
-                <span className="text-xs text-stone-300">Sizning joriy o&apos;rningiz</span>
-                <span className="font-display text-sm font-bold text-amber-400 tabular-nums">
-                  #{userRank} o&apos;rin · {formatUzNumber(state.balance)} TapCoin
+              {/* Current User Real Rank Card */}
+              <div className="tapuz-card rounded-[16px] px-3.5 py-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-stone-300">Sizning joriy o&apos;rningiz</span>
+                  {currentLbUser?.inLeaderboard && currentLbUser.rank !== null ? (
+                    <span className="font-display text-sm font-bold text-amber-400 tabular-nums">
+                      #{currentLbUser.rank} o&apos;rin
+                    </span>
+                  ) : (
+                    <span className="text-xs font-semibold text-stone-400 tabular-nums">
+                      Reytingda emas
+                    </span>
+                  )}
+                </div>
+
+                {currentLbUser?.inLeaderboard ? (
+                  <div className="flex items-center justify-between gap-2 text-[11.5px] text-stone-300 tabular-nums">
+                    <span className="truncate">
+                      <strong className="text-white">{currentLbUser.displayName}</strong> ·{' '}
+                      <span className="text-stone-400">
+                        {currentLbUser.level}-daraja ({currentLbUser.levelName})
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-bold text-amber-300 shrink-0">
+                      <GoldCoinIcon size={14} />
+                      {formatUzNumber(currentUserPrimaryCoins)}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-amber-300/85 leading-snug">
+                    Reytingda faqat tasdiqlangan Telegram o&apos;yinchilari qatnashadi. Ilovani rasmiy Telegram bot orqali oching.
+                  </div>
+                )}
+              </div>
+
+              {/* Meta Row: Total Verified Players + Refresh */}
+              <div className="flex items-center justify-between gap-2 text-[11px] text-stone-400 px-0.5">
+                <span className="tabular-nums">
+                  {leaderboardData
+                    ? `${formatUzNumber(leaderboardData.totalRealPlayers)} ta haqiqiy o'yinchi${
+                        leaderboardMode === 'monthly' ? ` · ${leaderboardData.monthKey}` : ''
+                      }`
+                    : leaderboardLoading
+                      ? 'Server bazasidan yuklanmoqda...'
+                      : leaderboardError
+                        ? "Ma'lumotni yuklab bo'lmadi"
+                        : 'Server bazasidan yuklanmoqda...'}
                 </span>
+                <button
+                  type="button"
+                  disabled={leaderboardLoading}
+                  onClick={onRefreshLeaderboard}
+                  className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${leaderboardLoading ? 'animate-spin' : ''}`} />
+                  {leaderboardLoading ? 'Yangilanmoqda...' : 'Yangilash'}
+                </button>
               </div>
 
-              <div className="space-y-2">
-                {combinedLeaderboard.map((player, idx) => {
-                  const rank = idx + 1;
-                  const isMe = player.id === 'current_user';
-                  const coins =
-                    leaderboardMode === 'monthly' ? player.monthlyCoins : player.totalCoins;
+              {leaderboardError && (
+                <div className="rounded-2xl px-3.5 py-2.5 bg-rose-950/40 border border-rose-500/35 text-xs text-rose-200 flex items-center justify-between gap-2">
+                  <span>{leaderboardError}</span>
+                  <button
+                    type="button"
+                    disabled={leaderboardLoading}
+                    onClick={onRefreshLeaderboard}
+                    className="text-amber-300 font-semibold underline shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    Qayta
+                  </button>
+                </div>
+              )}
 
-                  return (
-                    <div
-                      key={player.id}
-                      className={`rounded-[16px] px-3.5 py-2.5 flex items-center justify-between gap-3 ${
-                        isMe
-                          ? 'tapuz-card-wide'
-                          : 'bg-[#120C08] border border-stone-800/80'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold tabular-nums shrink-0 ${
-                            rank === 1
-                              ? 'bg-amber-400 text-black'
-                              : rank === 2
-                                ? 'bg-stone-300 text-black'
-                                : rank === 3
-                                  ? 'bg-orange-600 text-white'
-                                  : 'bg-stone-900 text-stone-400'
-                          }`}
-                        >
-                          {rank}
+              {leaderboardLoading && realLeaderboardPlayers.length === 0 ? (
+                <div className="tapuz-card-subtle rounded-[16px] p-5 text-center text-xs text-stone-400">
+                  Haqiqiy o&apos;yinchilar reytingi serverdan yuklanmoqda...
+                </div>
+              ) : realLeaderboardPlayers.length === 0 && !leaderboardError ? (
+                <div className="tapuz-card-subtle rounded-[16px] p-5 text-center space-y-1.5">
+                  <div className="text-xs font-semibold text-stone-200">
+                    Hozircha reytingda tasdiqlangan o&apos;yinchilar yo&apos;q
+                  </div>
+                  <p className="text-[11px] text-stone-400 leading-relaxed">
+                    Reyting jadvalida faqat Telegram orqali tasdiqlangan haqiqiy o&apos;yinchilar ko&apos;rsatiladi.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {realLeaderboardPlayers.map((player) => {
+                    const rank = player.rank;
+                    const isMe = player.isCurrentUser;
+                    const coins =
+                      leaderboardMode === 'monthly' ? player.monthlyCoins : player.totalCoins;
+
+                    return (
+                      <div
+                        key={player.playerKey}
+                        className={`rounded-[16px] px-3.5 py-3 flex items-center justify-between gap-3 ${
+                          isMe
+                            ? 'tapuz-card-wide'
+                            : 'bg-[#120C08] border border-stone-800/80'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold tabular-nums shrink-0 ${
+                              rank === 1
+                                ? 'bg-amber-400 text-black'
+                                : rank === 2
+                                  ? 'bg-stone-300 text-black'
+                                  : rank === 3
+                                    ? 'bg-orange-600 text-white'
+                                    : 'bg-stone-900 text-stone-400'
+                            }`}
+                          >
+                            {rank}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-semibold text-white truncate leading-tight">
+                              {player.displayName}
+                              {isMe && (
+                                <span className="ml-1.5 text-[10.5px] font-bold text-amber-400">
+                                  (Siz)
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-stone-400 truncate mt-0.5">
+                              {player.level}-daraja · {player.levelName}
+                            </div>
+                          </div>
                         </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-white truncate">
-                            {player.name}
-                          </div>
-                          <div className="text-[11px] text-stone-400">
-                            {player.level}-daraja · {player.username}
-                          </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <GoldCoinIcon size={16} />
+                          <span className="text-[13px] font-bold text-amber-300 tabular-nums">
+                            {formatUzNumber(coins)}
+                          </span>
                         </div>
                       </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <GoldCoinIcon size={16} />
-                        <span className="text-xs font-bold text-amber-300 tabular-nums">
-                          {formatUzNumber(coins)}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </>
           )}
 
@@ -662,45 +757,13 @@ export const Sheets: React.FC<SheetsProps> = ({
             </>
           )}
 
-          {/* BALANCE DETAILS */}
+          {/* BALANCE & COMPLETE COIN TRANSACTION HISTORY */}
           {activeSheet === 'balance' && (
-            <>
-              <div className="tapuz-card rounded-[20px] p-4 flex items-center justify-between">
-                <div>
-                  <div className="text-xs text-stone-400">Mavjud balans</div>
-                  <div className="font-display text-3xl font-extrabold text-white tabular-nums mt-1">
-                    {formatUzNumber(state.balance)}
-                  </div>
-                  <div className="text-xs text-amber-400 mt-1 tabular-nums">
-                    Jami topilgan: {formatUzNumber(state.totalEarned)} TapCoin
-                  </div>
-                </div>
-                <GoldCoinIcon size={54} />
-              </div>
-
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-stone-300">So&apos;nggi amallar</div>
-                {state.activities.map((act) => (
-                  <div
-                    key={act.id}
-                    className="rounded-[14px] px-3.5 py-2.5 bg-[#120C08] border border-stone-800/80 flex items-center justify-between"
-                  >
-                    <div>
-                      <div className="text-xs font-semibold text-white">{act.title}</div>
-                      <div className="text-[11px] text-stone-500">{act.time}</div>
-                    </div>
-                    <span
-                      className={`text-xs font-bold tabular-nums ${
-                        act.type === 'earn' ? 'text-amber-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {act.type === 'earn' ? '+' : '-'}
-                      {formatUzNumber(act.amount)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </>
+            <CoinHistorySection
+              userToken={userToken}
+              refreshSignal={balanceRefreshSignal}
+              fallbackBalance={state.balance}
+            />
           )}
 
           {/* SETTINGS */}

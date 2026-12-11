@@ -8,12 +8,18 @@ declare global {
 
 export const createPool = () => {
   if (!global._postgresPool) {
+    const parsedPoolMax = Number(process.env.SQL_POOL_MAX);
+    const poolMax =
+      Number.isFinite(parsedPoolMax) && parsedPoolMax >= 5 && parsedPoolMax <= 50
+        ? Math.floor(parsedPoolMax)
+        : 20;
+
     global._postgresPool = new Pool({
       host: process.env.SQL_HOST,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
-      max: 20,
+      max: poolMax,
       idleTimeoutMillis: 60_000,
       connectionTimeoutMillis: 15_000,
       query_timeout: 15_000,
@@ -87,6 +93,42 @@ export async function withDbRetry<T>(
         const delayMs = attempt === 1 ? 250 : 750;
         console.warn(
           `Transient DB error in ${label} (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
+export function isDeadlockError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: unknown; cause?: unknown };
+  if (err.code === '40P01') return true;
+  return err.cause ? isDeadlockError(err.cause) : false;
+}
+
+/**
+ * Retries PostgreSQL deadlocks (SQLSTATE 40P01) strictly at complete transaction boundaries.
+ * Callers MUST pass an entire self-contained transaction (BEGIN..COMMIT), never partial inner statements.
+ */
+export async function withTransactionDeadlockRetry<T>(
+  transactionOp: () => Promise<T>,
+  label: string,
+  maxAttempts = 3,
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await transactionOp();
+    } catch (error) {
+      lastError = error;
+      if (attempt < maxAttempts && isDeadlockError(error)) {
+        const delayMs = 20 * attempt + Math.floor(Math.random() * 25);
+        console.warn(
+          `Deadlock (40P01) in ${label} (attempt ${attempt}/${maxAttempts}), retrying full transaction in ${delayMs}ms`,
         );
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;

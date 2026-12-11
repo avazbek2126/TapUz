@@ -1,5 +1,6 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   index,
   integer,
@@ -23,6 +24,8 @@ export const users = pgTable(
     referredByUserId: text('referred_by_user_id'),
     balance: integer('balance').notNull().default(0),
     totalEarned: integer('total_earned').notNull().default(0),
+    monthlyTapEarned: integer('monthly_tap_earned').notNull().default(0),
+    monthlyTapMonth: text('monthly_tap_month'),
     referralEarnings: integer('referral_earnings').notNull().default(0),
     totalTaps: integer('total_taps').notNull().default(0),
     energy: integer('energy').notNull().default(100),
@@ -41,6 +44,12 @@ export const users = pgTable(
     flagReasons: text('flag_reasons').notNull().default('[]'),
     riskScore: integer('risk_score').notNull().default(0),
     deviceFingerprint: text('device_fingerprint'),
+    rewardRestrictedUntil: timestamp('reward_restricted_until', { withTimezone: true }),
+    rewardRestrictionReason: text('reward_restriction_reason'),
+    fraudReviewStatus: text('fraud_review_status').notNull().default('none'), // 'none' | 'pending' | 'reviewed' | 'dismissed' | 'restricted' | 'restored'
+    fraudReviewedAt: timestamp('fraud_reviewed_at', { withTimezone: true }),
+    fraudReviewedBy: text('fraud_reviewed_by'),
+    fraudDetectedAt: timestamp('fraud_detected_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     lastActiveAt: timestamp('last_active_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -48,6 +57,7 @@ export const users = pgTable(
     index('idx_users_status').on(table.status),
     index('idx_users_device_fp').on(table.deviceFingerprint),
     index('idx_users_referred_by').on(table.referredByUserId),
+    index('idx_users_fraud_review_status').on(table.fraudReviewStatus),
   ],
 );
 
@@ -190,13 +200,15 @@ export const tasks = pgTable(
     id: text('id').primaryKey(),
     title: text('title').notNull(),
     description: text('description').notNull().default(''),
-    taskType: text('task_type').notNull(), // 'telegram_channel' | 'telegram_group' | 'instagram' | 'youtube' | 'tap_milestone' | 'custom'
+    taskType: text('task_type').notNull(),
     category: text('category').notNull().default('ijtimoiy'), // 'barchasi' | 'ijtimoiy' | 'faollik'
     rewardAmount: integer('reward_amount').notNull(),
     targetUrl: text('target_url'),
     telegramTarget: text('telegram_target'),
-    verificationMethod: text('verification_method').notNull().default('link_visit'), // 'telegram_member' | 'tap_milestone' | 'link_visit'
+    verificationMethod: text('verification_method').notNull().default('manual_approval'), // 'telegram_member' | 'tap_milestone' | 'referral_milestone' | 'manual_approval' | 'verification_code'
     targetTaps: integer('target_taps'),
+    targetReferrals: integer('target_referrals'),
+    verificationCode: text('verification_code'),
     displayOrder: integer('display_order').notNull().default(0),
     isActive: boolean('is_active').notNull().default(true),
     isArchived: boolean('is_archived').notNull().default(false),
@@ -215,11 +227,118 @@ export const tasks = pgTable(
   ],
 );
 
-export const usersRelations = relations(users, ({ many }) => ({
+export const taskSubmissions = pgTable(
+  'task_submissions',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id),
+    status: text('status').notNull().default('pending'), // 'pending' | 'approved' | 'rejected'
+    proofNote: text('proof_note').notNull().default(''),
+    adminNote: text('admin_note'),
+    reviewedBy: text('reviewed_by'),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_task_submissions_user_task').on(table.userId, table.taskId),
+    index('idx_task_submissions_status_created').on(table.status, table.createdAt),
+    index('idx_task_submissions_task').on(table.taskId),
+  ],
+);
+
+export const coinTransactions = pgTable(
+  'coin_transactions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id),
+    txType: text('tx_type').notNull(), // 'income' | 'expense'
+    category: text('category').notNull(), // 'tap' | 'referral' | 'task' | 'daily' | 'achievement' | 'admin_reward' | 'upgrade' | 'adjustment'
+    amount: integer('amount').notNull(),
+    balanceAfter: integer('balance_after').notNull(),
+    description: text('description').notNull(),
+    reason: text('reason').notNull().default(''),
+    sourceTable: text('source_table'),
+    sourceId: text('source_id'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_coin_transactions_user_idem').on(table.userId, table.idempotencyKey),
+    index('idx_coin_transactions_user_created').on(table.userId, table.createdAt),
+    index('idx_coin_transactions_user_type_cat').on(table.userId, table.txType, table.category),
+  ],
+);
+
+export const fraudEvents = pgTable(
+  'fraud_events',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    signalCode: text('signal_code').notNull(),
+    category: text('category').notNull(), // 'tap' | 'referral' | 'reward_abuse' | 'identity' | 'device'
+    severity: text('severity').notNull(), // 'low' | 'medium' | 'high'
+    points: integer('points').notNull().default(0),
+    description: text('description').notNull(),
+    evidenceJson: text('evidence_json').notNull().default('{}'),
+    dedupeKey: text('dedupe_key').notNull(),
+    occurrenceCount: integer('occurrence_count').notNull().default(1),
+    status: text('status').notNull().default('open'), // 'open' | 'reviewed' | 'dismissed'
+    firstDetectedAt: timestamp('first_detected_at', { withTimezone: true }).notNull().defaultNow(),
+    lastDetectedAt: timestamp('last_detected_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_fraud_events_user_dedupe').on(table.userId, table.dedupeKey),
+    index('idx_fraud_events_user_last').on(table.userId, table.lastDetectedAt),
+    index('idx_fraud_events_status_sev').on(table.status, table.severity),
+  ],
+);
+
+export const tapRateWindows = pgTable(
+  'tap_rate_windows',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    reqTs: bigint('req_ts', { mode: 'number' })
+      .array()
+      .notNull()
+      .default(sql`'{}'::bigint[]`),
+    acceptedTs: bigint('accepted_ts', { mode: 'number' })
+      .array()
+      .notNull()
+      .default(sql`'{}'::bigint[]`),
+    acceptedCounts: integer('accepted_counts')
+      .array()
+      .notNull()
+      .default(sql`'{}'::integer[]`),
+    invalidTs: bigint('invalid_ts', { mode: 'number' })
+      .array()
+      .notNull()
+      .default(sql`'{}'::bigint[]`),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [index('idx_tap_rate_windows_expires').on(table.expiresAt)],
+);
+
+export const usersRelations = relations(users, ({ one, many }) => ({
   referralsMade: many(referrals, { relationName: 'referrer' }),
   rewardClaims: many(rewardClaims),
   sponsorChannelClaims: many(sponsorChannelClaims),
   adminUserRewards: many(adminUserRewards),
+  taskSubmissions: many(taskSubmissions),
+  coinTransactions: many(coinTransactions),
+  fraudEvents: many(fraudEvents),
+  tapRateWindow: one(tapRateWindows),
 }));
 
 export const referralsRelations = relations(referrals, ({ one }) => ({
@@ -263,6 +382,42 @@ export const adminUserRewardsRelations = relations(adminUserRewards, ({ one }) =
   }),
 }));
 
+export const tasksRelations = relations(tasks, ({ many }) => ({
+  submissions: many(taskSubmissions),
+}));
+
+export const taskSubmissionsRelations = relations(taskSubmissions, ({ one }) => ({
+  task: one(tasks, {
+    fields: [taskSubmissions.taskId],
+    references: [tasks.id],
+  }),
+  user: one(users, {
+    fields: [taskSubmissions.userId],
+    references: [users.id],
+  }),
+}));
+
+export const coinTransactionsRelations = relations(coinTransactions, ({ one }) => ({
+  user: one(users, {
+    fields: [coinTransactions.userId],
+    references: [users.id],
+  }),
+}));
+
+export const fraudEventsRelations = relations(fraudEvents, ({ one }) => ({
+  user: one(users, {
+    fields: [fraudEvents.userId],
+    references: [users.id],
+  }),
+}));
+
+export const tapRateWindowsRelations = relations(tapRateWindows, ({ one }) => ({
+  user: one(users, {
+    fields: [tapRateWindows.userId],
+    references: [users.id],
+  }),
+}));
+
 export type UserRecord = typeof users.$inferSelect;
 export type ReferralRecord = typeof referrals.$inferSelect;
 export type RewardClaimRecord = typeof rewardClaims.$inferSelect;
@@ -271,3 +426,7 @@ export type SponsorChannelRecord = typeof sponsorChannels.$inferSelect;
 export type SponsorChannelClaimRecord = typeof sponsorChannelClaims.$inferSelect;
 export type AdminUserRewardRecord = typeof adminUserRewards.$inferSelect;
 export type TaskRecord = typeof tasks.$inferSelect;
+export type TaskSubmissionRecord = typeof taskSubmissions.$inferSelect;
+export type CoinTransactionRecord = typeof coinTransactions.$inferSelect;
+export type FraudEventRecord = typeof fraudEvents.$inferSelect;
+export type TapRateWindowRecord = typeof tapRateWindows.$inferSelect;

@@ -1,13 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   CalendarClock,
   Check,
   CheckCircle2,
   ChevronRight,
+  Clock,
   Copy,
+  ExternalLink,
   Flame,
   Gift,
+  Globe,
+  History,
   Instagram,
+  KeyRound,
+  MessageSquare,
   Send,
   Share2,
   ShieldAlert,
@@ -30,15 +37,25 @@ import {
   getLocalDateKey,
   getStreakMultiplier,
   LEVELS,
-  TASKS,
 } from '../data/gameData';
 import {
+  DynamicTaskType,
+  openSafeTaskUrl,
   openTelegramChannelLink,
   ReferralsMeResponse,
+  RewardRestrictionNotice,
+  UserDynamicTask,
   UserSponsorChannel,
 } from '../services/api';
-import { GameState, SheetId, TaskItem } from '../types';
+import { GameState, SheetId, TabId } from '../types';
 import { GoldCoinIcon } from './Icons';
+import { ReferralStatisticsSection } from './ReferralStatisticsSection';
+
+const TikTokGlyph: React.FC<{ className?: string }> = ({ className = 'w-5 h-5' }) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+    <path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64 2.93 2.93 0 0 1 .88.13V9.4a6.84 6.84 0 0 0-1-.05A6.33 6.33 0 0 0 5 20.1a6.34 6.34 0 0 0 10.86-4.43v-7a8.16 8.16 0 0 0 4.77 1.52v-3.4a4.85 4.85 0 0 1-1-.1z" />
+  </svg>
+);
 
 function getTimeUntilMidnight(): string {
   const now = new Date();
@@ -51,30 +68,95 @@ function getTimeUntilMidnight(): string {
   return `${h}:${m}:${s}`;
 }
 
+const RewardRestrictionBanner: React.FC<{ restriction: RewardRestrictionNotice }> = ({
+  restriction,
+}) => {
+  const untilLabel = (() => {
+    try {
+      return new Date(restriction.restrictedUntil).toLocaleString('uz-UZ', {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return restriction.restrictedUntil;
+    }
+  })();
+
+  return (
+    <div className="rounded-[20px] p-3.5 bg-[#1B0D0E] border border-rose-500/45 space-y-2">
+      <div className="flex items-start gap-2.5">
+        <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+        <div className="min-w-0 space-y-1">
+          <div className="text-xs font-bold text-rose-200">
+            Mukofot olish vaqtincha cheklangan ({untilLabel} gacha)
+          </div>
+          <div className="text-[11px] text-stone-300 leading-snug">
+            Sabab: {restriction.reason}
+          </div>
+          <div className="text-[10.5px] text-stone-400 leading-snug">
+            Mavjud TapCoin balansingiz va tranzaksiyalar tarixingiz saqlanib qolgan. Agar bu
+            xatolik deb hisoblasangiz, qayta ko&apos;rib chiqish uchun murojaat qiling.
+          </div>
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={() => openTelegramChannelLink('https://t.me/tapcoin_app_bot')}
+        className="w-full min-h-[38px] px-3 rounded-xl bg-rose-500/15 border border-rose-400/40 text-rose-200 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+      >
+        <ExternalLink className="w-3.5 h-3.5" />
+        <span>Qayta ko&apos;rib chiqish so&apos;rovi</span>
+      </button>
+    </div>
+  );
+};
+
 interface TasksTabViewProps {
   state: GameState;
+  rewardRestriction?: RewardRestrictionNotice | null;
+  dynamicTasks: UserDynamicTask[];
+  tasksLoading: boolean;
+  verifyingTaskId: string | null;
+  validReferralCount: number;
   sponsorChannels: UserSponsorChannel[];
   sponsorsLoading: boolean;
   verifyingSponsorId: string | null;
   onClaimDaily: () => Promise<void> | void;
   onVerifySponsor: (channel: UserSponsorChannel) => Promise<void>;
-  onCompleteTask: (task: TaskItem) => void;
+  onCompleteTask: (
+    task: UserDynamicTask,
+    options?: { proofNote?: string; verificationCode?: string },
+  ) => Promise<{ ok: boolean; pendingApproval?: boolean; message?: string }>;
+  onNavigateTab: (tab: TabId) => void;
   onOpenSheet: (sheet: SheetId) => void;
 }
 
 export const TasksTabView: React.FC<TasksTabViewProps> = ({
   state,
+  rewardRestriction,
+  dynamicTasks,
+  tasksLoading,
+  verifyingTaskId,
+  validReferralCount,
   sponsorChannels,
   sponsorsLoading,
   verifyingSponsorId,
   onClaimDaily,
   onVerifySponsor,
   onCompleteTask,
+  onNavigateTab,
 }) => {
   const [filter, setFilter] = useState<'barchasi' | 'ijtimoiy' | 'faollik'>('barchasi');
-  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [claimingDaily, setClaimingDaily] = useState(false);
   const [countdown, setCountdown] = useState<string>(getTimeUntilMidnight);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [proofInputs, setProofInputs] = useState<Record<string, string>>({});
+  const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
+  const [taskFeedback, setTaskFeedback] = useState<Record<string, { ok: boolean; text: string }>>(
+    {},
+  );
 
   useEffect(() => {
     setCountdown(getTimeUntilMidnight());
@@ -114,42 +196,122 @@ export const TasksTabView: React.FC<TasksTabViewProps> = ({
     }
   };
 
-  const filteredTasks = TASKS.filter((t) => {
+  const filteredTasks = dynamicTasks.filter((t) => {
     if (filter === 'barchasi') return true;
-    if (filter === 'ijtimoiy') return t.category === 'ijtimoiy' || t.category === 'maxsus';
-    return t.category === 'faollik';
+    return t.category === filter || t.category === 'barchasi';
   });
 
-  const handleTaskAction = (task: TaskItem) => {
-    if (state.completedTasks.includes(task.id)) return;
-    if (task.targetTaps && state.totalTaps < task.targetTaps) return;
-
-    setVerifyingId(task.id);
-    window.setTimeout(() => {
-      onCompleteTask(task);
-      setVerifyingId(null);
-    }, 650);
+  const handleStartTask = (task: UserDynamicTask) => {
+    if (task.targetUrl) {
+      openSafeTaskUrl(task.targetUrl);
+      if (
+        task.verificationMethod === 'manual_approval' ||
+        task.verificationMethod === 'verification_code'
+      ) {
+        setExpandedTaskId(task.id);
+      }
+      return;
+    }
+    if (task.taskType === 'invite_friends') {
+      onNavigateTab('friends');
+      return;
+    }
+    if (task.taskType === 'tap_milestone') {
+      onNavigateTab('home');
+      return;
+    }
+    setExpandedTaskId(task.id);
   };
 
-  const renderTaskIcon = (icon: TaskItem['icon']) => {
+  const handleVerifyTask = async (task: UserDynamicTask) => {
+    if (task.isCompleted || task.submissionStatus === 'pending' || verifyingTaskId) return;
+
+    if (task.verificationMethod === 'verification_code') {
+      const code = (codeInputs[task.id] ?? '').trim();
+      if (!code) {
+        setExpandedTaskId(task.id);
+        setTaskFeedback((prev) => ({
+          ...prev,
+          [task.id]: { ok: false, text: 'Maxfiy tasdiqlash kodini kiriting' },
+        }));
+        return;
+      }
+      const res = await onCompleteTask(task, { verificationCode: code });
+      if (res.message) {
+        setTaskFeedback((prev) => ({
+          ...prev,
+          [task.id]: { ok: res.ok, text: res.message! },
+        }));
+      }
+      if (res.ok) {
+        setExpandedTaskId(null);
+      }
+      return;
+    }
+
+    if (task.verificationMethod === 'manual_approval') {
+      if (expandedTaskId !== task.id) {
+        setExpandedTaskId(task.id);
+        return;
+      }
+      const proofNote = (proofInputs[task.id] ?? '').trim();
+      const res = await onCompleteTask(task, { proofNote });
+      if (res.message) {
+        setTaskFeedback((prev) => ({
+          ...prev,
+          [task.id]: { ok: res.ok, text: res.message! },
+        }));
+      }
+      if (res.ok) {
+        setExpandedTaskId(null);
+      }
+      return;
+    }
+
+    const res = await onCompleteTask(task);
+    if (res.message) {
+      setTaskFeedback((prev) => ({
+        ...prev,
+        [task.id]: { ok: res.ok, text: res.message! },
+      }));
+    }
+  };
+
+  const renderTaskIcon = (type: DynamicTaskType) => {
     const cls = 'w-5 h-5 text-amber-400';
-    switch (icon) {
-      case 'telegram':
+    switch (type) {
+      case 'telegram_channel':
         return <Send className={cls} />;
-      case 'instagram':
-        return <Instagram className={cls} />;
+      case 'telegram_group':
+        return <Users className={cls} />;
+      case 'telegram_discussion':
+        return <MessageSquare className={cls} />;
+      case 'youtube_subscribe':
+      case 'youtube_like':
+      case 'youtube_watch':
       case 'youtube':
         return <Youtube className={cls} />;
-      case 'tap':
+      case 'instagram_follow':
+      case 'instagram_like':
+      case 'instagram_visit':
+      case 'instagram':
+        return <Instagram className={cls} />;
+      case 'tiktok_follow':
+      case 'tiktok_like':
+      case 'tiktok_watch':
+        return <TikTokGlyph className={cls} />;
+      case 'website_visit':
+        return <Globe className={cls} />;
+      case 'invite_friends':
+        return <UserPlus className={cls} />;
+      case 'tap_milestone':
         return <Zap className={cls} />;
-      case 'friends':
-        return <Users className={cls} />;
       default:
         return <Star className={cls} />;
     }
   };
 
-  const completedCount = state.completedTasks.length;
+  const completedCount = dynamicTasks.filter((t) => t.isCompleted).length;
 
   return (
     <div className="px-4 pt-2 pb-6 space-y-5">
@@ -161,9 +323,11 @@ export const TasksTabView: React.FC<TasksTabViewProps> = ({
           </p>
         </div>
         <span className="text-xs text-amber-400 font-semibold tabular-nums">
-          {completedCount} / {TASKS.length} bajarildi
+          {completedCount} / {dynamicTasks.length} bajarildi
         </span>
       </div>
+
+      {rewardRestriction?.active && <RewardRestrictionBanner restriction={rewardRestriction} />}
 
       {/* KUNLIK MUKOFOTLAR (MOVED INTO VAZIFALAR — FULL STREAK, HISTORY & ANTI-DUPLICATE PROTECTION) */}
       <section className="space-y-3" aria-label="Kunlik mukofotlar">
@@ -464,88 +628,284 @@ export const TasksTabView: React.FC<TasksTabViewProps> = ({
         ))}
       </div>
 
-      {/* Tasks List */}
+      {/* Dynamic Tasks List (Live from PostgreSQL) */}
       <div className="space-y-2.5">
-        {filteredTasks.map((task) => {
-          const isDone = state.completedTasks.includes(task.id);
-          const isVerifying = verifyingId === task.id;
-          const progress = task.targetTaps
-            ? Math.min(100, Math.round((state.totalTaps / task.targetTaps) * 100))
-            : null;
-          const canClaim = !isDone && (!task.targetTaps || state.totalTaps >= task.targetTaps);
+        {tasksLoading && dynamicTasks.length === 0 ? (
+          <div className="tapuz-card-subtle rounded-[18px] p-5 text-center text-xs text-stone-400">
+            Vazifalar yuklanmoqda...
+          </div>
+        ) : filteredTasks.length === 0 ? (
+          <div className="tapuz-card-subtle rounded-[18px] p-5 text-center text-xs text-stone-400">
+            Ushbu bo&apos;limda hozircha faol vazifalar mavjud emas.
+          </div>
+        ) : (
+          filteredTasks.map((task) => {
+            const isDone = task.isCompleted || state.completedTasks.includes(task.id);
+            const isPendingApproval = !isDone && task.submissionStatus === 'pending';
+            const isRejected = !isDone && task.submissionStatus === 'rejected';
+            const isVerifying = verifyingTaskId === task.id;
+            const isExpanded = expandedTaskId === task.id;
+            const feedback = taskFeedback[task.id];
 
-          return (
-            <div
-              key={task.id}
-              className="tapuz-card-wide rounded-[18px] p-3.5 flex items-center justify-between gap-3"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-11 h-11 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-center justify-center shrink-0">
-                  {renderTaskIcon(task.icon)}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[13.5px] font-semibold text-white leading-snug">
-                    {task.title}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-xs mt-1">
-                    <GoldCoinIcon size={15} />
-                    <span className="font-bold text-amber-400 tabular-nums">
-                      +{formatUzNumber(task.reward)}
-                    </span>
-                    <span className="text-stone-500">·</span>
-                    <span className="text-stone-400 truncate">
-                      {task.targetTaps
-                        ? `${Math.min(state.totalTaps, task.targetTaps)} / ${task.targetTaps} bosish`
-                        : task.subtitle}
-                    </span>
-                  </div>
-                  {progress !== null && !isDone && (
-                    <div className="mt-2 h-1.5 w-36 rounded-full bg-stone-800 overflow-hidden">
-                      <div
-                        className="h-full gold-progress-fill rounded-full transition-all duration-300"
-                        style={{ width: `${progress}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
+            const isTapTask = task.verificationMethod === 'tap_milestone' && task.targetTaps;
+            const isRefTask =
+              task.verificationMethod === 'referral_milestone' && task.targetReferrals;
 
-              <button
-                type="button"
-                disabled={isDone || !canClaim || isVerifying}
-                onClick={() => handleTaskAction(task)}
-                className={`shrink-0 min-h-[38px] px-3.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-                  isDone
-                    ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 cursor-default flex items-center gap-1'
-                    : canClaim
-                      ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black hover:brightness-110 active:scale-95 cursor-pointer'
-                      : 'bg-stone-900 text-stone-500 border border-stone-800 cursor-not-allowed'
-                }`}
+            const tapProgress = isTapTask
+              ? Math.min(100, Math.round((state.totalTaps / task.targetTaps!) * 100))
+              : null;
+            const refProgress = isRefTask
+              ? Math.min(100, Math.round((validReferralCount / task.targetReferrals!) * 100))
+              : null;
+
+            const tapReady = !isTapTask || state.totalTaps >= task.targetTaps!;
+            const refReady = !isRefTask || validReferralCount >= task.targetReferrals!;
+            const milestoneReady = tapReady && refReady;
+
+            const verificationHint =
+              task.verificationMethod === 'telegram_member'
+                ? 'Telegram Bot tekshiruvi'
+                : task.verificationMethod === 'tap_milestone'
+                  ? 'Tap hisoblagichi'
+                  : task.verificationMethod === 'referral_milestone'
+                    ? 'Referal hisoblagichi'
+                    : task.verificationMethod === 'verification_code'
+                      ? 'Maxfiy kod'
+                      : 'Admin tasdiqlaydi';
+
+            return (
+              <div
+                key={task.id}
+                className="tapuz-card-wide rounded-[18px] p-3.5 space-y-3"
               >
-                {isDone ? (
-                  <>
-                    <Check className="w-3.5 h-3.5" />
-                    Bajarildi
-                  </>
-                ) : isVerifying ? (
-                  'Tekshirilmoqda...'
-                ) : canClaim ? (
-                  'Olish'
-                ) : (
-                  'Jarayonda'
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-center justify-center shrink-0 mt-0.5">
+                    {renderTaskIcon(task.taskType)}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="text-[13.5px] font-semibold text-white leading-snug">
+                        {task.title}
+                      </div>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 whitespace-nowrap ${
+                          isDone
+                            ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                            : isPendingApproval
+                              ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                              : isRejected
+                                ? 'bg-rose-500/15 text-rose-300 border border-rose-500/35'
+                                : 'bg-stone-900/90 text-stone-400 border border-stone-700/70'
+                        }`}
+                      >
+                        {isDone
+                          ? 'Bajarildi'
+                          : isPendingApproval
+                            ? 'Tekshiruvda'
+                            : isRejected
+                              ? 'Rad etildi'
+                              : verificationHint}
+                      </span>
+                    </div>
+
+                    {task.description && (
+                      <p className="text-[11.5px] text-stone-400 mt-1 leading-snug">
+                        {task.description}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs mt-1.5">
+                      <span className="inline-flex items-center gap-1 font-bold text-amber-400 tabular-nums">
+                        <GoldCoinIcon size={15} />+{formatUzNumber(task.rewardAmount)}
+                      </span>
+                      {isTapTask && (
+                        <>
+                          <span className="text-stone-600">·</span>
+                          <span className="text-stone-300 text-[11px] tabular-nums">
+                            {Math.min(state.totalTaps, task.targetTaps!)} / {task.targetTaps} bosish
+                          </span>
+                        </>
+                      )}
+                      {isRefTask && (
+                        <>
+                          <span className="text-stone-600">·</span>
+                          <span className="text-stone-300 text-[11px] tabular-nums">
+                            {Math.min(validReferralCount, task.targetReferrals!)} /{' '}
+                            {task.targetReferrals} do&apos;st
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {tapProgress !== null && !isDone && (
+                      <div className="mt-2 h-1.5 w-full rounded-full bg-stone-800 overflow-hidden">
+                        <div
+                          className="h-full gold-progress-fill rounded-full transition-all duration-300"
+                          style={{ width: `${tapProgress}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {refProgress !== null && !isDone && (
+                      <div className="mt-2 h-1.5 w-full rounded-full bg-stone-800 overflow-hidden">
+                        <div
+                          className="h-full gold-progress-fill rounded-full transition-all duration-300"
+                          style={{ width: `${refProgress}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Rejected admin note */}
+                {isRejected && task.submissionAdminNote && (
+                  <div className="rounded-xl px-3 py-2 bg-rose-950/35 border border-rose-500/35 text-[11px] text-rose-200 flex items-start gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Admin izohi:</strong> {task.submissionAdminNote}
+                    </span>
+                  </div>
                 )}
-              </button>
-            </div>
-          );
-        })}
+
+                {/* Inline verification feedback */}
+                {feedback && !isDone && (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-[11px] leading-snug border ${
+                      feedback.ok
+                        ? 'bg-emerald-950/30 border-emerald-500/35 text-emerald-200'
+                        : 'bg-rose-950/35 border-rose-500/35 text-rose-200'
+                    }`}
+                  >
+                    {feedback.text}
+                  </div>
+                )}
+
+                {/* Completed / Pending / Action Controls */}
+                {isDone ? (
+                  <div className="w-full min-h-[38px] rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-emerald-400 text-xs font-bold flex items-center justify-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    Vazifa bajarildi · Mukofot olindi
+                  </div>
+                ) : isPendingApproval ? (
+                  <div className="w-full min-h-[38px] rounded-xl bg-amber-500/12 border border-amber-500/35 text-amber-300 text-xs font-semibold flex items-center justify-center gap-1.5 px-3 text-center">
+                    <Clock className="w-4 h-4 shrink-0" />
+                    Admin tasdiqlashi kutilmoqda
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {/* Expandable Verification Code Input */}
+                    {task.verificationMethod === 'verification_code' && isExpanded && (
+                      <div className="flex gap-2">
+                        <div className="relative flex-1">
+                          <KeyRound className="w-3.5 h-3.5 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            maxLength={64}
+                            value={codeInputs[task.id] ?? ''}
+                            onChange={(e) =>
+                              setCodeInputs((prev) => ({ ...prev, [task.id]: e.target.value }))
+                            }
+                            placeholder="Maxfiy kodni kiriting..."
+                            className="w-full min-h-[40px] pl-8 pr-3 rounded-xl bg-[#0B0705] border border-amber-500/40 text-xs text-white font-mono placeholder:text-stone-500 focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isVerifying}
+                          onClick={() => handleVerifyTask(task)}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-black text-xs font-bold cursor-pointer active:scale-95 transition-transform disabled:opacity-55 whitespace-nowrap"
+                        >
+                          {isVerifying ? 'Tekshirilmoqda...' : 'Tasdiqlash'}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Expandable Manual Approval Proof Input */}
+                    {task.verificationMethod === 'manual_approval' && isExpanded && (
+                      <div className="space-y-2 rounded-xl p-2.5 bg-[#0D0906] border border-amber-500/25">
+                        <input
+                          type="text"
+                          maxLength={240}
+                          value={proofInputs[task.id] ?? ''}
+                          onChange={(e) =>
+                            setProofInputs((prev) => ({ ...prev, [task.id]: e.target.value }))
+                          }
+                          placeholder="Profil @username yoki bajarilganligi haqida izoh (ixtiyoriy)"
+                          className="w-full min-h-[38px] px-3 rounded-xl bg-[#0B0705] border border-stone-700 text-xs text-white placeholder:text-stone-500 focus:outline-none focus:border-amber-400"
+                        />
+                        <button
+                          type="button"
+                          disabled={isVerifying}
+                          onClick={() => handleVerifyTask(task)}
+                          className="w-full min-h-[40px] rounded-xl bg-gradient-to-r from-amber-400 via-amber-500 to-orange-500 text-black text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 transition-transform disabled:opacity-55"
+                        >
+                          <ShieldCheck className="w-4 h-4" />
+                          {isVerifying ? 'Yuborilmoqda...' : "Admin tekshiruviga yuborish"}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* 2-Button Action Row: Complete Task + Verify Task */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleStartTask(task)}
+                        className="min-h-[40px] px-2.5 rounded-xl bg-[#19110A] border border-amber-500/45 text-amber-300 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 transition-transform hover:bg-amber-500/10 whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        Vazifani bajarish
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isVerifying || !milestoneReady}
+                        onClick={() => {
+                          if (
+                            (task.verificationMethod === 'verification_code' ||
+                              task.verificationMethod === 'manual_approval') &&
+                            !isExpanded
+                          ) {
+                            setExpandedTaskId(task.id);
+                            return;
+                          }
+                          void handleVerifyTask(task);
+                        }}
+                        className={`min-h-[40px] px-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
+                          milestoneReady
+                            ? 'bg-gradient-to-r from-amber-400 via-amber-500 to-orange-500 text-black hover:brightness-110 active:scale-95 cursor-pointer disabled:opacity-55'
+                            : 'bg-stone-900 text-stone-500 border border-stone-800 cursor-not-allowed'
+                        }`}
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                        {isVerifying
+                          ? 'Tekshirilmoqda...'
+                          : !milestoneReady
+                            ? 'Jarayonda'
+                            : task.verificationMethod === 'manual_approval'
+                              ? isRejected
+                                ? 'Qayta yuborish'
+                                : 'Tekshirish'
+                              : task.verificationMethod === 'verification_code'
+                                ? 'Kodni kiritish'
+                                : 'Tekshirish'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
       </div>
     </div>
   );
 };
 
 interface FriendsTabViewProps {
+  userToken: string | null;
   referralData: ReferralsMeResponse | null;
   referralLoading: boolean;
+  referralRefreshSignal?: number;
   authError: string | null;
   authMode: 'telegram_verified' | 'preview_session' | 'google_linked' | null;
   onApplyReferralCode: (code: string) => Promise<{ ok: boolean; message: string }>;
@@ -553,8 +913,10 @@ interface FriendsTabViewProps {
 }
 
 export const FriendsTabView: React.FC<FriendsTabViewProps> = ({
+  userToken,
   referralData,
-  referralLoading,
+  referralLoading: _referralLoading,
+  referralRefreshSignal = 0,
   authError,
   authMode,
   onApplyReferralCode,
@@ -631,8 +993,6 @@ export const FriendsTabView: React.FC<FriendsTabViewProps> = ({
     }
     setApplyBusy(false);
   };
-
-  const referralsList = referralData?.referrals ?? [];
 
   return (
     <div className="px-4 pt-2 pb-6 space-y-4">
@@ -772,80 +1132,19 @@ export const FriendsTabView: React.FC<FriendsTabViewProps> = ({
         )}
       </div>
 
-      {/* Friends List from Backend DB */}
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-white">
-            Tasdiqlangan do&apos;stlar ({referralData?.validReferralCount ?? 0})
-          </h3>
-          <span className="text-[11px] text-stone-400">
-            Bazadan jonli ma&apos;lumot
-          </span>
-        </div>
-
-        {referralLoading ? (
-          <div className="text-center text-xs text-stone-400 py-5">Yuklanmoqda...</div>
-        ) : referralsList.length === 0 ? (
-          <div className="tapuz-card-subtle rounded-[16px] p-4 text-center text-xs text-stone-400">
-            Hali do&apos;stlaringiz yo&apos;q. Yuqoridagi havolani nusxalab ulashing!
-          </div>
-        ) : (
-          referralsList.map((friend) => (
-            <div
-              key={friend.id}
-              className="tapuz-card-subtle rounded-[16px] p-3 flex items-center justify-between gap-2"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-full bg-stone-900 border border-amber-500/35 flex items-center justify-center text-amber-400 font-bold text-sm shrink-0">
-                  {friend.name.slice(0, 1).toUpperCase()}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-white truncate">
-                    {friend.name}{' '}
-                    {friend.isPremium && (
-                      <span className="text-[11px] font-medium text-amber-400">· Premium</span>
-                    )}
-                  </div>
-                  <div className="text-xs text-stone-400 truncate">
-                    {friend.username} ·{' '}
-                    <span
-                      className={
-                        friend.rewardStatus === 'credited'
-                          ? 'text-emerald-400'
-                          : 'text-rose-400'
-                      }
-                    >
-                      {friend.rewardStatus === 'credited'
-                        ? 'Tasdiqlangan'
-                        : friend.rewardStatus === 'revoked'
-                          ? 'Bekor qilingan'
-                          : 'Tekshiruvda'}
-                    </span>
-                  </div>
-                </div>
-              </div>
-              <div className="text-right shrink-0">
-                <div
-                  className={`text-xs font-bold tabular-nums ${
-                    friend.rewardStatus === 'revoked'
-                      ? 'text-stone-500 line-through'
-                      : 'text-amber-400'
-                  }`}
-                >
-                  +{formatUzNumber(friend.rewardAmount)}
-                </div>
-                <div className="text-[10px] text-stone-500">TapCoin</div>
-              </div>
-            </div>
-          ))
-        )}
-      </div>
+      {/* Complete Referral Statistics & Paginated Histories (PostgreSQL authoritative) */}
+      <ReferralStatisticsSection
+        userToken={userToken}
+        refreshSignal={referralRefreshSignal}
+      />
     </div>
   );
 };
 
 interface ProfileTabViewProps {
   state: GameState;
+  rewardRestriction?: RewardRestrictionNotice | null;
+  totalTasksCount: number;
   validReferralCount: number;
   isTelegramAdmin: boolean;
   onOpenSheet: (sheet: SheetId) => void;
@@ -854,6 +1153,8 @@ interface ProfileTabViewProps {
 
 export const ProfileTabView: React.FC<ProfileTabViewProps> = ({
   state,
+  rewardRestriction,
+  totalTasksCount,
   validReferralCount,
   isTelegramAdmin,
   onOpenSheet,
@@ -886,6 +1187,8 @@ export const ProfileTabView: React.FC<ProfileTabViewProps> = ({
 
   return (
     <div className="px-4 pt-2 pb-6 space-y-4">
+      {rewardRestriction?.active && <RewardRestrictionBanner restriction={rewardRestriction} />}
+
       {/* User Identity Card */}
       <div className="tapuz-card-wide rounded-[22px] p-4 flex items-center gap-3.5">
         <div
@@ -989,7 +1292,7 @@ export const ProfileTabView: React.FC<ProfileTabViewProps> = ({
         <div className="tapuz-card-subtle rounded-[18px] p-3.5">
           <div className="text-xs text-stone-400">Bajarilgan vazifalar</div>
           <div className="font-display text-xl font-bold text-white tabular-nums mt-1">
-            {state.completedTasks.length} / {TASKS.length}
+            {state.completedTasks.length} / {totalTasksCount}
           </div>
         </div>
         <div className="tapuz-card-subtle rounded-[18px] p-3.5">
@@ -1054,6 +1357,25 @@ export const ProfileTabView: React.FC<ProfileTabViewProps> = ({
             <span className="text-xs font-semibold text-white">Reyting</span>
           </div>
           <ChevronRight className="w-4 h-4 text-amber-400" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenSheet('balance')}
+          className="col-span-2 tapuz-card-wide rounded-[18px] p-3.5 flex items-center justify-between cursor-pointer hover:brightness-110 active:scale-[0.99] transition-all"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center shrink-0">
+              <History className="w-4.5 h-4.5 text-amber-400" />
+            </div>
+            <div className="text-left">
+              <div className="text-xs font-semibold text-white">Coin tarixi</div>
+              <div className="text-[10.5px] text-stone-400">
+                Barcha kirim, chiqim va mukofotlar tarixi
+              </div>
+            </div>
+          </div>
+          <ChevronRight className="w-4 h-4 text-amber-400 shrink-0" />
         </button>
       </div>
 

@@ -45,7 +45,7 @@ export interface TelegramUpdate {
   callback_query?: TelegramCallbackQuery;
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -123,6 +123,137 @@ async function callTelegramApi<T = unknown>(
     console.error(`Telegram Bot API request failed for method: ${method}`);
     return { ok: false, description: "Telegram API bilan bog'lanishda xatolik" };
   }
+}
+
+export type TelegramNotificationDeliveryOutcome =
+  | { status: 'sent'; messageId: number }
+  | { status: 'blocked'; error: string }
+  | { status: 'not_started'; error: string }
+  | { status: 'failed'; error: string };
+
+/**
+ * Sends a direct Telegram notification to a single verified Telegram user ID via the existing bot.
+ * Classifies blocked bots, users who have not started the bot, and handles 429 rate-limit backoff once.
+ * Never logs or exposes the bot token.
+ */
+export async function sendTelegramNotificationMessage(
+  botToken: string,
+  params: {
+    telegramId: string;
+    htmlText: string;
+    includeOpenAppButton?: boolean;
+    miniAppUrl?: string;
+  },
+): Promise<TelegramNotificationDeliveryOutcome> {
+  const token = botToken.trim();
+  if (!token) {
+    return { status: 'failed', error: 'TELEGRAM_BOT_TOKEN serverda sozlanmagan' };
+  }
+
+  const tgId = params.telegramId.trim();
+  if (!/^\d{5,15}$/.test(tgId)) {
+    return { status: 'failed', error: "Noto'g'ri Telegram foydalanuvchi ID" };
+  }
+
+  const appUrl = (params.miniAppUrl || CANONICAL_PUBLIC_APP_URL).trim();
+  const replyMarkup =
+    params.includeOpenAppButton !== false && appUrl.startsWith('https://')
+      ? {
+          inline_keyboard: [
+            [
+              {
+                text: '⚡️ TapUz ilovasini ochish',
+                web_app: { url: appUrl },
+              },
+            ],
+          ],
+        }
+      : undefined;
+
+  const attemptSend = async (): Promise<{
+    httpStatus: number;
+    ok: boolean;
+    messageId: number;
+    description: string;
+    retryAfterSec: number | null;
+  }> => {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: Number(tgId),
+          text: params.htmlText,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_markup: replyMarkup,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        result?: { message_id?: number };
+        description?: string;
+        parameters?: { retry_after?: number };
+      };
+
+      const rawDesc = String(data.description || `Telegram API error (${res.status})`);
+      const safeDesc = rawDesc.replaceAll(token, '[REDACTED]').slice(0, 220);
+      const retryAfterSec =
+        typeof data.parameters?.retry_after === 'number' && data.parameters.retry_after > 0
+          ? data.parameters.retry_after
+          : null;
+
+      return {
+        httpStatus: res.status,
+        ok: Boolean(res.ok && data.ok),
+        messageId: typeof data.result?.message_id === 'number' ? data.result.message_id : 0,
+        description: safeDesc,
+        retryAfterSec,
+      };
+    } catch {
+      return {
+        httpStatus: 0,
+        ok: false,
+        messageId: 0,
+        description: "Telegram API bilan bog'lanishda tarmoq xatoligi",
+        retryAfterSec: null,
+      };
+    }
+  };
+
+  let attempt = await attemptSend();
+
+  // Respect Telegram 429 Retry-After cleanly (bounded to 5 seconds per single retry)
+  if (!attempt.ok && attempt.httpStatus === 429) {
+    const waitMs = Math.min(Math.max(attempt.retryAfterSec ?? 1, 1), 5) * 1000;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    attempt = await attemptSend();
+  }
+
+  if (attempt.ok) {
+    return { status: 'sent', messageId: attempt.messageId };
+  }
+
+  const lower = attempt.description.toLowerCase();
+  if (
+    lower.includes('bot was blocked by the user') ||
+    lower.includes('user is deactivated') ||
+    lower.includes('bot was kicked')
+  ) {
+    return { status: 'blocked', error: attempt.description };
+  }
+
+  if (
+    lower.includes("bot can't initiate conversation") ||
+    lower.includes('chat not found') ||
+    lower.includes('forbidden: bot cannot initiate')
+  ) {
+    return { status: 'not_started', error: attempt.description };
+  }
+
+  return { status: 'failed', error: attempt.description };
 }
 
 export type VerifiedMemberStatus = 'member' | 'administrator' | 'creator';
@@ -645,6 +776,9 @@ export async function handleTelegramUpdate(
       firstName: from.first_name?.trim() || 'Foydalanuvchi',
       isPremium: Boolean(from.is_premium),
     });
+    void import('../src/db/notifications.ts')
+      .then((m) => m.clearTelegramUserBlocked(telegramId))
+      .catch(() => {});
 
     await callTelegramApi(botToken, 'answerCallbackQuery', {
       callback_query_id: cq.id,
@@ -716,6 +850,9 @@ export async function handleTelegramUpdate(
     firstName,
     isPremium,
   });
+  void import('../src/db/notifications.ts')
+    .then((m) => m.clearTelegramUserBlocked(telegramId))
+    .catch(() => {});
 
   if (user.status === 'suspended' || user.status === 'removed') {
     await callTelegramApi(botToken, 'sendMessage', {
@@ -732,14 +869,21 @@ export async function handleTelegramUpdate(
     const startPayload = parts.length > 1 ? parts[1].trim() : '';
 
     let referralNotice = '';
-    let referrerNotifyTarget: { chatId: number; rewardAmount: number } | null = null;
+    let referrerNotifyTarget: {
+      referrerUserId: string;
+      referrerTelegramId: string;
+      referrerName: string;
+      rewardAmount: number;
+    } | null = null;
     if (startPayload && /^[A-Za-z0-9_-]{4,32}$/.test(startPayload) && !user.referredByUserId) {
       const assigned = await assignReferralAtomically(user.id, startPayload);
       if (assigned.ok) {
         referralNotice = `\n🎉 Siz <b>${escapeHtml(assigned.referrerName)}</b> taklifi orqali muvaffaqiyatli qo'shildingiz!`;
         if (assigned.referrerTelegramId && /^\d{5,15}$/.test(assigned.referrerTelegramId)) {
           referrerNotifyTarget = {
-            chatId: Number(assigned.referrerTelegramId),
+            referrerUserId: assigned.referrerUserId,
+            referrerTelegramId: assigned.referrerTelegramId,
+            referrerName: assigned.referrerName,
             rewardAmount: assigned.rewardAmount,
           };
         }
@@ -777,11 +921,22 @@ export async function handleTelegramUpdate(
 
     if (referrerNotifyTarget) {
       outboundCalls.push(
-        callTelegramApi(botToken, 'sendMessage', {
-          chat_id: referrerNotifyTarget.chatId,
-          text: `🎉 Yangi tasdiqlangan do'st <b>${escapeHtml(firstName)}</b> havolangiz orqali qo'shildi!\n💰 Sizga <b>+${formatCoins(referrerNotifyTarget.rewardAmount)} TapCoin</b> qo'shildi.`,
-          parse_mode: 'HTML',
-        }),
+        import('../src/db/notifications.ts')
+          .then((m) =>
+            m.notifyReferralRewardReceived({
+              referrerUser: {
+                id: referrerNotifyTarget!.referrerUserId,
+                telegramId: referrerNotifyTarget!.referrerTelegramId,
+                firstName: referrerNotifyTarget!.referrerName,
+                status: 'active',
+                isTelegramVerified: true,
+              },
+              referredUserId: user.id,
+              referredFirstName: firstName,
+              rewardAmount: referrerNotifyTarget!.rewardAmount,
+            }),
+          )
+          .catch(() => {}),
       );
     }
 

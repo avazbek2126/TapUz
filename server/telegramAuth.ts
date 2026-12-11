@@ -1,15 +1,32 @@
 import crypto from 'node:crypto';
 import {
-  getAdminConfigValue,
   isAuthorizedAdminTelegramId,
   PRIMARY_ADMIN_TELEGRAM_ID,
-  setAdminConfigIfAbsent,
 } from '../src/db/repository.ts';
 
-const SESSION_SIGNING_KEY =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+function resolveSessionSigningKey(): string {
+  const explicit = process.env.SESSION_SECRET?.trim();
+  if (explicit && explicit.length >= 16) {
+    return explicit;
+  }
+  // Derive a stable, high-entropy server-only key from existing runtime secrets so
+  // session tokens survive dev/Cloud Run restarts and multi-instance scaling without 401 rollbacks.
+  const secretSeedParts = [
+    process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '',
+    process.env.SQL_PASSWORD?.trim() ?? '',
+    process.env.SQL_HOST?.trim() ?? '',
+    process.env.SQL_DB_NAME?.trim() ?? '',
+  ].filter((part) => part.length > 0);
+  if (secretSeedParts.length > 0) {
+    return crypto
+      .createHmac('sha256', 'tapuz-session-signing-key-v1')
+      .update(secretSeedParts.join('|'))
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SIGNING_KEY = resolveSessionSigningKey();
 
 const MAX_INIT_DATA_AGE_SECONDS = 86_400; // 24 hours
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -30,6 +47,7 @@ export interface SessionPayload {
   role: 'user' | 'admin';
   telegramId?: string;
   verified?: boolean;
+  demoSid?: string;
   exp: number;
 }
 
@@ -203,75 +221,4 @@ export function verifySessionToken(token: string | undefined | null): SessionPay
   } catch {
     return null;
   }
-}
-
-export async function getAdminAuthStatus(): Promise<{
-  configuredViaEnv: boolean;
-  claimedInDb: boolean;
-  requiresSetup: boolean;
-  telegramBotConfigured: boolean;
-  adminTelegramId: string;
-}> {
-  const envPasscode = process.env.ADMIN_PASSCODE?.trim() ?? '';
-  const configuredViaEnv = envPasscode.length > 0;
-  const stored = await getAdminConfigValue('admin_passcode_hash');
-  const claimedInDb = Boolean(stored);
-  const telegramBotConfigured = (process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '').length > 0;
-
-  return {
-    configuredViaEnv,
-    claimedInDb,
-    requiresSetup: !configuredViaEnv && !claimedInDb,
-    telegramBotConfigured,
-    adminTelegramId: PRIMARY_ADMIN_TELEGRAM_ID,
-  };
-}
-
-export function hashPasscode(passcode: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-export function verifyHashedPasscode(passcode: string, stored: string): boolean {
-  const parts = stored.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, hashHex] = parts;
-  const derived = crypto.scryptSync(passcode, salt, 64);
-  const expected = Buffer.from(hashHex, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
-}
-
-export async function verifyAdminPasscode(passcode: string): Promise<boolean> {
-  if (!passcode || typeof passcode !== 'string') return false;
-  const envPasscode = process.env.ADMIN_PASSCODE?.trim() ?? '';
-  if (envPasscode.length > 0) {
-    const a = crypto.createHash('sha256').update(passcode).digest();
-    const b = crypto.createHash('sha256').update(envPasscode).digest();
-    return crypto.timingSafeEqual(a, b);
-  }
-
-  const stored = await getAdminConfigValue('admin_passcode_hash');
-  if (!stored) return false;
-  return verifyHashedPasscode(passcode, stored);
-}
-
-export async function bootstrapAdminPasscode(
-  passcode: string,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const envPasscode = process.env.ADMIN_PASSCODE?.trim() ?? '';
-  if (envPasscode.length > 0) {
-    return { ok: false, error: "Admin paroli server muhitida allaqachon o'rnatilgan" };
-  }
-  if (!passcode || passcode.trim().length < 6 || passcode.length > 128) {
-    return { ok: false, error: "Parol kamida 6 ta belgidan iborat bo'lishi kerak" };
-  }
-
-  const hashed = hashPasscode(passcode);
-  const inserted = await setAdminConfigIfAbsent('admin_passcode_hash', hashed);
-  if (!inserted) {
-    return { ok: false, error: 'Admin paroli allaqachon sozlangan' };
-  }
-  return { ok: true };
 }

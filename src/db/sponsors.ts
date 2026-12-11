@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, withDbRetry, withTransactionDeadlockRetry } from './index.ts';
 import {
   adminAuditLogs,
   rewardClaims,
@@ -10,6 +10,11 @@ import {
   type SponsorChannelRecord,
 } from './schema.ts';
 import { verifyTelegramChannelMembership } from '../../server/telegramBot.ts';
+import { recordCoinTransactionInTx } from './coinLedger.ts';
+import {
+  formatRestrictionErrorMessage,
+  getActiveRewardRestriction,
+} from '../../server/antiFraud.ts';
 
 export interface SponsorChannelInput {
   title: string;
@@ -113,23 +118,60 @@ export function normalizeSponsorChannelInput(
   };
 }
 
+export async function listActiveSponsorChannelsPublic() {
+  try {
+    const activeChannels = await withDbRetry(
+      () =>
+        db
+          .select()
+          .from(sponsorChannels)
+          .where(and(eq(sponsorChannels.isActive, true), eq(sponsorChannels.isArchived, false)))
+          .orderBy(desc(sponsorChannels.createdAt)),
+      'listActiveSponsorChannelsPublic.channels',
+    );
+
+    return activeChannels.map((ch) => ({
+      id: ch.id,
+      title: ch.title,
+      description: ch.description,
+      telegramUsername: ch.telegramUsername,
+      inviteUrl: ch.inviteUrl,
+      rewardAmount: ch.rewardAmount,
+      isClaimed: false,
+      claimedAt: null,
+    }));
+  } catch (error) {
+    console.error('Database query failed (listActiveSponsorChannelsPublic):', error);
+    throw new Error("Homiy kanallar ro'yxatini yuklashda xatolik yuz berdi", { cause: error });
+  }
+}
+
 export async function listActiveSponsorChannelsForUser(userId: string) {
   try {
-    const activeChannels = await db
-      .select()
-      .from(sponsorChannels)
-      .where(and(eq(sponsorChannels.isActive, true), eq(sponsorChannels.isArchived, false)))
-      .orderBy(desc(sponsorChannels.createdAt));
-
-    const userClaims = await db
-      .select({
-        channelId: sponsorChannelClaims.channelId,
-        claimedAt: sponsorChannelClaims.claimedAt,
-        rewardAmount: sponsorChannelClaims.rewardAmount,
-        memberStatus: sponsorChannelClaims.memberStatus,
-      })
-      .from(sponsorChannelClaims)
-      .where(eq(sponsorChannelClaims.userId, userId));
+    const [activeChannels, userClaims] = await Promise.all([
+      withDbRetry(
+        () =>
+          db
+            .select()
+            .from(sponsorChannels)
+            .where(and(eq(sponsorChannels.isActive, true), eq(sponsorChannels.isArchived, false)))
+            .orderBy(desc(sponsorChannels.createdAt)),
+        'listActiveSponsorChannelsForUser.channels',
+      ),
+      withDbRetry(
+        () =>
+          db
+            .select({
+              channelId: sponsorChannelClaims.channelId,
+              claimedAt: sponsorChannelClaims.claimedAt,
+              rewardAmount: sponsorChannelClaims.rewardAmount,
+              memberStatus: sponsorChannelClaims.memberStatus,
+            })
+            .from(sponsorChannelClaims)
+            .where(eq(sponsorChannelClaims.userId, userId)),
+        'listActiveSponsorChannelsForUser.claims',
+      ),
+    ]);
 
     const claimByChannelId = new Map(userClaims.map((c) => [c.channelId, c]));
 
@@ -512,8 +554,12 @@ export async function verifyAndClaimSponsorChannel(params: {
   try {
     const userRows = await db.select().from(users).where(eq(users.id, params.userId)).limit(1);
     const user = userRows[0];
-    if (!user || user.status !== 'active') {
+    if (!user || (user.status !== 'active' && user.status !== 'flagged')) {
       return { ok: false, status: 403, error: 'Hisobingiz faol emas' };
+    }
+    const restriction = getActiveRewardRestriction(user);
+    if (restriction) {
+      return { ok: false, status: 403, error: formatRestrictionErrorMessage(restriction) };
     }
     if (!user.isTelegramVerified || !user.telegramId || !/^\d{5,15}$/.test(user.telegramId)) {
       return {
@@ -574,108 +620,158 @@ export async function verifyAndClaimSponsorChannel(params: {
     const rewardClaimId = `clm_${crypto.randomBytes(6).toString('hex')}`;
     const auditId = `aud_${crypto.randomBytes(6).toString('hex')}`;
 
-    const txResult = await db.transaction(async (tx) => {
-      // Re-verify active status inside transaction
-      const freshChannelRows = await tx
-        .select()
-        .from(sponsorChannels)
-        .where(
-          and(
-            eq(sponsorChannels.id, channel.id),
-            eq(sponsorChannels.isActive, true),
-            eq(sponsorChannels.isArchived, false),
-          ),
-        )
-        .limit(1);
-      const freshChannel = freshChannelRows[0];
-      if (!freshChannel) {
-        return {
-          ok: false as const,
-          status: 404,
-          error: 'Ushbu homiy kanal endi faol emas',
-        };
-      }
+    const txResult = await withDbRetry(
+      () =>
+        withTransactionDeadlockRetry(
+          () =>
+            db.transaction(async (tx) => {
+              // Lock user row first (global lock order) and re-verify active/unrestricted status
+              const lockedUserRows = await tx
+                .select()
+                .from(users)
+                .where(eq(users.id, user.id))
+                .for('update')
+                .limit(1);
+              const lockedUser = lockedUserRows[0];
+              if (
+                !lockedUser ||
+                (lockedUser.status !== 'active' && lockedUser.status !== 'flagged')
+              ) {
+                return { ok: false as const, status: 403, error: 'Hisobingiz faol emas' };
+              }
+              const txRestriction = getActiveRewardRestriction(lockedUser, now);
+              if (txRestriction) {
+                return {
+                  ok: false as const,
+                  status: 403,
+                  error: formatRestrictionErrorMessage(txRestriction),
+                };
+              }
 
-      // Unique constraints uq_sponsor_claims_channel_user & uq_sponsor_claims_channel_tg
-      // enforce strict single-claim semantics even under simultaneous concurrent requests.
-      const insertedSponsorClaim = await tx
-        .insert(sponsorChannelClaims)
-        .values({
-          id: claimId,
-          channelId: freshChannel.id,
-          userId: user.id,
-          telegramId: user.telegramId!,
-          rewardAmount: freshChannel.rewardAmount,
-          memberStatus: membership.status,
-          claimedAt: now,
-        })
-        .onConflictDoNothing()
-        .returning();
+              // Re-verify active status inside transaction
+              const freshChannelRows = await tx
+                .select()
+                .from(sponsorChannels)
+                .where(
+                  and(
+                    eq(sponsorChannels.id, channel.id),
+                    eq(sponsorChannels.isActive, true),
+                    eq(sponsorChannels.isArchived, false),
+                  ),
+                )
+                .limit(1);
+              const freshChannel = freshChannelRows[0];
+              if (!freshChannel) {
+                return {
+                  ok: false as const,
+                  status: 404,
+                  error: 'Ushbu homiy kanal endi faol emas',
+                };
+              }
 
-      if (insertedSponsorClaim.length === 0) {
-        return {
-          ok: false as const,
-          status: 409,
-          alreadyClaimed: true,
-          error: 'Ushbu kanal mukofoti allaqachon olingan',
-        };
-      }
+              // Unique constraints uq_sponsor_claims_channel_user & uq_sponsor_claims_channel_tg
+              // enforce strict single-claim semantics even under simultaneous concurrent requests.
+              const insertedSponsorClaim = await tx
+                .insert(sponsorChannelClaims)
+                .values({
+                  id: claimId,
+                  channelId: freshChannel.id,
+                  userId: lockedUser.id,
+                  telegramId: lockedUser.telegramId!,
+                  rewardAmount: freshChannel.rewardAmount,
+                  memberStatus: membership.status,
+                  claimedAt: now,
+                })
+                .onConflictDoNothing()
+                .returning();
 
-      const insertedRewardClaim = await tx
-        .insert(rewardClaims)
-        .values({
-          id: rewardClaimId,
-          userId: user.id,
-          claimType: 'sponsor_channel',
-          claimKey: `sponsor:${freshChannel.id}`,
-          amount: freshChannel.rewardAmount,
-          status: 'credited',
-          createdAt: now,
-        })
-        .onConflictDoNothing()
-        .returning();
+              if (insertedSponsorClaim.length === 0) {
+                return {
+                  ok: false as const,
+                  status: 409,
+                  alreadyClaimed: true,
+                  error: 'Ushbu kanal mukofoti allaqachon olingan',
+                };
+              }
 
-      if (insertedRewardClaim.length === 0) {
-        throw new Error('DUPLICATE_REWARD_CLAIM');
-      }
+              const insertedRewardClaim = await tx
+                .insert(rewardClaims)
+                .values({
+                  id: rewardClaimId,
+                  userId: lockedUser.id,
+                  claimType: 'sponsor_channel',
+                  claimKey: `sponsor:${freshChannel.id}`,
+                  amount: freshChannel.rewardAmount,
+                  status: 'credited',
+                  createdAt: now,
+                })
+                .onConflictDoNothing()
+                .returning();
 
-      const updatedUserRows = await tx
-        .update(users)
-        .set({
-          balance: sql`${users.balance} + ${freshChannel.rewardAmount}`,
-          totalEarned: sql`${users.totalEarned} + ${freshChannel.rewardAmount}`,
-          lastActiveAt: now,
-        })
-        .where(eq(users.id, user.id))
-        .returning({ balance: users.balance, totalEarned: users.totalEarned });
+              if (insertedRewardClaim.length === 0) {
+                throw new Error('DUPLICATE_REWARD_CLAIM');
+              }
 
-      await tx.insert(adminAuditLogs).values({
-        id: auditId,
-        adminActor: `user_tg:${user.telegramId}`,
-        action: 'SPONSOR_REWARD_CLAIMED',
-        targetUserId: user.id,
-        details: JSON.stringify({
-          channelId: freshChannel.id,
-          channelTitle: freshChannel.title,
-          telegramUsername: freshChannel.telegramUsername,
-          rewardAmount: freshChannel.rewardAmount,
-          memberStatus: membership.status,
-        }),
-        createdAt: now,
-      });
+              const updatedUserRows = await tx
+                .update(users)
+                .set({
+                  balance: sql`${users.balance} + ${freshChannel.rewardAmount}`,
+                  totalEarned: sql`${users.totalEarned} + ${freshChannel.rewardAmount}`,
+                  lastActiveAt: now,
+                })
+                .where(eq(users.id, lockedUser.id))
+                .returning({ balance: users.balance, totalEarned: users.totalEarned });
 
-      return {
-        ok: true as const,
-        channelId: freshChannel.id,
-        channelTitle: freshChannel.title,
-        rewardAmount: freshChannel.rewardAmount,
-        memberStatus: membership.status,
-        newBalance: updatedUserRows[0]?.balance ?? user.balance + freshChannel.rewardAmount,
-        newTotalEarned:
-          updatedUserRows[0]?.totalEarned ?? user.totalEarned + freshChannel.rewardAmount,
-        claimedAt: now.toISOString(),
-      };
-    });
+              const newBalanceAfterSponsor =
+                updatedUserRows[0]?.balance ?? lockedUser.balance + freshChannel.rewardAmount;
+
+              await recordCoinTransactionInTx(tx, {
+                userId: lockedUser.id,
+                txType: 'income',
+                category: 'task',
+                amount: freshChannel.rewardAmount,
+                balanceAfter: newBalanceAfterSponsor,
+                description: `Homiy kanal: ${freshChannel.title}`,
+                reason: `${freshChannel.telegramUsername} kanaliga obuna`,
+                sourceTable: 'reward_claims',
+                sourceId: rewardClaimId,
+                idempotencyKey: `sponsor:${freshChannel.id}`,
+                createdAt: now,
+              });
+
+              await tx.insert(adminAuditLogs).values({
+                id: auditId,
+                adminActor: `user_tg:${lockedUser.telegramId}`,
+                action: 'SPONSOR_REWARD_CLAIMED',
+                targetUserId: lockedUser.id,
+                details: JSON.stringify({
+                  channelId: freshChannel.id,
+                  channelTitle: freshChannel.title,
+                  telegramUsername: freshChannel.telegramUsername,
+                  rewardAmount: freshChannel.rewardAmount,
+                  memberStatus: membership.status,
+                }),
+                createdAt: now,
+              });
+
+              return {
+                ok: true as const,
+                channelId: freshChannel.id,
+                channelTitle: freshChannel.title,
+                rewardAmount: freshChannel.rewardAmount,
+                memberStatus: membership.status,
+                newBalance:
+                  updatedUserRows[0]?.balance ?? lockedUser.balance + freshChannel.rewardAmount,
+                newTotalEarned:
+                  updatedUserRows[0]?.totalEarned ??
+                  lockedUser.totalEarned + freshChannel.rewardAmount,
+                claimedAt: now.toISOString(),
+              };
+            }),
+          'verifyAndClaimSponsorChannel',
+        ),
+      'verifyAndClaimSponsorChannel',
+    );
 
     return txResult;
   } catch (error) {

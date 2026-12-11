@@ -19,6 +19,13 @@ export interface AuthUserInfo {
   energyUpdatedAt?: string;
   serverTime?: string;
   status: string;
+  rewardRestriction?: RewardRestrictionNotice | null;
+}
+
+export interface RewardRestrictionNotice {
+  active: boolean;
+  reason: string;
+  restrictedUntil: string;
 }
 
 export interface AuthResponse {
@@ -28,14 +35,18 @@ export interface AuthResponse {
   isNewUser?: boolean;
   referralAssigned?: { referrerName: string; rewardAmount: number } | null;
   user: AuthUserInfo;
+  gameState?: ServerGameStateResponse;
 }
 
 export interface ServerReferralItem {
   id: string;
   name: string;
   username: string;
+  level?: number;
+  balance?: number;
   isPremium: boolean;
   isTelegramVerified: boolean;
+  isVerifiedValid?: boolean;
   rewardAmount: number;
   rewardStatus: 'pending' | 'credited' | 'revoked' | 'blocked';
   userStatus: 'active' | 'flagged' | 'suspended' | 'removed';
@@ -52,6 +63,69 @@ export interface ReferralsMeResponse {
   totalReferralCount: number;
   referredBy: { name: string; username: string | null; code: string } | null;
   referrals: ServerReferralItem[];
+}
+
+export interface ReferralPaginationMeta {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface UserReferralStatisticsResponse {
+  overview: {
+    totalInvited: number;
+    registeredReferrals: number;
+    qualifiedReferrals: number;
+    totalRewardsEarned: number;
+    pendingRewardsCount: number;
+    pendingRewardsAmount: number;
+    pendingSupported: boolean;
+    trackingNote: string;
+  };
+  whoInvitedMe: {
+    displayName: string;
+    referralStatus: 'pending' | 'completed' | 'rejected';
+    referrerStatus: 'active' | 'flagged' | 'suspended' | 'removed';
+    joinedAt: string;
+    invitedAt: string | null;
+  } | null;
+  invitedFriends: {
+    items: Array<{
+      id: string;
+      displayName: string;
+      registeredAt: string;
+      referralStatus: 'qualified' | 'pending' | 'rejected';
+      rewardStatus: 'pending' | 'completed' | 'rejected';
+      rewardAmount: number;
+      isPremium: boolean;
+    }>;
+    pagination: ReferralPaginationMeta;
+  };
+  rewardHistory: {
+    totalEarned: number;
+    items: Array<{
+      id: string;
+      friendDisplayName: string;
+      amount: number;
+      rewardDate: string;
+      status: 'pending' | 'completed' | 'rejected';
+    }>;
+    pagination: ReferralPaginationMeta;
+  };
+  invitationHistory: {
+    order: 'asc' | 'desc';
+    items: Array<{
+      id: string;
+      displayName: string;
+      registeredAt: string;
+      invitedAt: string;
+      qualificationStatus: 'qualified' | 'pending' | 'not_qualified';
+      rewardIssued: boolean;
+      rewardAmount: number;
+    }>;
+    pagination: ReferralPaginationMeta;
+  };
 }
 
 export interface AdminFlagReason {
@@ -75,6 +149,10 @@ export interface AdminUserRecord {
   totalTaps: number;
   status: 'active' | 'flagged' | 'suspended' | 'removed';
   riskScore: number;
+  riskLevel?: 'low' | 'medium' | 'high';
+  reviewStatus?: 'none' | 'pending' | 'reviewed' | 'dismissed' | 'restricted' | 'restored';
+  detectedAt?: string | null;
+  rewardRestriction?: RewardRestrictionNotice | null;
   flagReasons: AdminFlagReason[];
   totalReferrals: number;
   creditedReferrals: number;
@@ -103,14 +181,6 @@ export interface AdminOverviewResponse {
   };
   users: AdminUserRecord[];
   auditLogs: AdminAuditLogEntry[];
-}
-
-export interface AdminAuthStatus {
-  configuredViaEnv: boolean;
-  claimedInDb: boolean;
-  requiresSetup: boolean;
-  telegramBotConfigured?: boolean;
-  adminTelegramId?: string;
 }
 
 export interface TelegramWebhookStatus {
@@ -218,8 +288,9 @@ export function getTelegramWebAppInitData(): string {
   return '';
 }
 
-export async function authenticateTelegramUser(): Promise<AuthResponse> {
-  const initData = getTelegramWebAppInitData();
+export async function authenticateTelegramUser(preReadInitData?: string): Promise<AuthResponse> {
+  const initData =
+    typeof preReadInitData === 'string' ? preReadInitData : getTelegramWebAppInitData();
   const res = await fetch('/api/auth/telegram', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -228,11 +299,102 @@ export async function authenticateTelegramUser(): Promise<AuthResponse> {
   return parseJsonOrThrow<AuthResponse>(res);
 }
 
+export interface RealLeaderboardPlayer {
+  playerKey: string;
+  rank: number;
+  displayName: string;
+  level: number;
+  levelName: string;
+  balance: number;
+  monthlyCoins: number;
+  totalCoins: number;
+  isCurrentUser: boolean;
+}
+
+export interface RealLeaderboardCurrentUser {
+  displayName: string;
+  level: number;
+  levelName: string;
+  balance: number;
+  monthlyCoins: number;
+  totalCoins: number;
+  rank: number | null;
+  inLeaderboard: boolean;
+}
+
+export interface RealLeaderboardResponse {
+  mode: 'monthly' | 'all';
+  monthKey: string;
+  updatedAt: string;
+  totalRealPlayers: number;
+  players: RealLeaderboardPlayer[];
+  currentUser: RealLeaderboardCurrentUser | null;
+}
+
+export async function fetchServerLeaderboard(
+  userToken: string,
+  mode: 'monthly' | 'all' = 'monthly',
+  options?: { signal?: AbortSignal },
+): Promise<RealLeaderboardResponse> {
+  const cacheBuster = Date.now();
+  const res = await fetch(
+    `/api/leaderboard?mode=${encodeURIComponent(mode)}&_t=${cacheBuster}`,
+    {
+      method: 'GET',
+      cache: 'no-store',
+      signal: options?.signal,
+      headers: {
+        Authorization: `Bearer ${userToken}`,
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Pragma: 'no-cache',
+      },
+    },
+  );
+  return parseJsonOrThrow<RealLeaderboardResponse>(res);
+}
+
 export async function fetchMyReferrals(userToken: string): Promise<ReferralsMeResponse> {
-  const res = await fetch('/api/referrals/me', {
+  const res = await fetch(`/api/referrals/me?_t=${Date.now()}`, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${userToken}` },
   });
   return parseJsonOrThrow<ReferralsMeResponse>(res);
+}
+
+export async function fetchUserReferralStatistics(
+  userToken: string,
+  params?: {
+    friendsPage?: number;
+    friendsLimit?: number;
+    rewardsPage?: number;
+    rewardsLimit?: number;
+    invitationsPage?: number;
+    invitationsLimit?: number;
+    invitationsOrder?: 'asc' | 'desc';
+  },
+  options?: { signal?: AbortSignal },
+): Promise<UserReferralStatisticsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.friendsPage) qs.set('friendsPage', String(params.friendsPage));
+  if (params?.friendsLimit) qs.set('friendsLimit', String(params.friendsLimit));
+  if (params?.rewardsPage) qs.set('rewardsPage', String(params.rewardsPage));
+  if (params?.rewardsLimit) qs.set('rewardsLimit', String(params.rewardsLimit));
+  if (params?.invitationsPage) qs.set('invitationsPage', String(params.invitationsPage));
+  if (params?.invitationsLimit) qs.set('invitationsLimit', String(params.invitationsLimit));
+  if (params?.invitationsOrder) qs.set('invitationsOrder', params.invitationsOrder);
+  qs.set('_t', String(Date.now()));
+
+  const res = await fetch(`/api/referrals/stats?${qs.toString()}`, {
+    method: 'GET',
+    cache: 'no-store',
+    signal: options?.signal,
+    headers: {
+      Authorization: `Bearer ${userToken}`,
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
+    },
+  });
+  return parseJsonOrThrow<UserReferralStatisticsResponse>(res);
 }
 
 export async function applyReferralCode(
@@ -248,29 +410,6 @@ export async function applyReferralCode(
     body: JSON.stringify({ referralCode }),
   });
   return parseJsonOrThrow(res);
-}
-
-export async function fetchAdminStatus(): Promise<AdminAuthStatus> {
-  const res = await fetch('/api/admin/status');
-  return parseJsonOrThrow<AdminAuthStatus>(res);
-}
-
-export async function bootstrapAdmin(passcode: string): Promise<{ token: string }> {
-  const res = await fetch('/api/admin/bootstrap', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passcode }),
-  });
-  return parseJsonOrThrow<{ token: string }>(res);
-}
-
-export async function loginAdmin(passcode: string): Promise<{ token: string }> {
-  const res = await fetch('/api/admin/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passcode }),
-  });
-  return parseJsonOrThrow<{ token: string }>(res);
 }
 
 export async function fetchAdminOverview(adminToken: string): Promise<AdminOverviewResponse> {
@@ -357,16 +496,6 @@ export async function recalculateReferrals(
     body: JSON.stringify({ confirmed: true }),
   });
   return parseJsonOrThrow(res);
-}
-
-export async function authenticateGoogleUser(firebaseIdToken: string): Promise<AuthResponse> {
-  const res = await fetch('/api/auth/google', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${firebaseIdToken}`,
-    },
-  });
-  return parseJsonOrThrow<AuthResponse>(res);
 }
 
 export async function loginAdminWithTelegram(
@@ -635,6 +764,7 @@ export interface ServerGameStateResponse {
     time: string;
     type: 'earn' | 'spend';
   }>;
+  rewardRestriction?: RewardRestrictionNotice | null;
 }
 
 export interface ServerTapResponse {
@@ -647,6 +777,7 @@ export interface ServerTapResponse {
   energy: number;
   maxEnergy: number;
   rechargeRate: number;
+  tapPower?: number;
   energyUpdatedAt: string;
   serverTime: string;
   deduplicated?: boolean;
@@ -688,14 +819,25 @@ export interface ServerDailyClaimResponse {
   totalEarned: number;
 }
 
-export interface ServerTaskClaimResponse {
-  ok: true;
-  taskId: string;
-  title: string;
-  rewardAmount: number;
-  balance: number;
-  totalEarned: number;
-}
+export type ServerTaskClaimResponse =
+  | {
+      ok: true;
+      pendingApproval?: false;
+      taskId: string;
+      title: string;
+      rewardAmount: number;
+      balance: number;
+      totalEarned: number;
+    }
+  | {
+      ok: true;
+      pendingApproval: true;
+      submissionId: string;
+      taskId: string;
+      title: string;
+      status: 'pending';
+      message: string;
+    };
 
 export async function fetchServerGameState(
   userToken: string,
@@ -737,6 +879,7 @@ export async function requestServerFreeRefill(
 export async function purchaseServerUpgradeApi(
   userToken: string,
   upgradeType: 'tap_power' | 'energy_limit' | 'recharge_speed',
+  options?: { expectedLevel?: number; idempotencyKey?: string },
 ): Promise<ServerUpgradeResponse> {
   const res = await fetch('/api/game/upgrade', {
     method: 'POST',
@@ -744,7 +887,11 @@ export async function purchaseServerUpgradeApi(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${userToken}`,
     },
-    body: JSON.stringify({ upgradeType }),
+    body: JSON.stringify({
+      upgradeType,
+      ...(options?.expectedLevel !== undefined ? { expectedLevel: options.expectedLevel } : {}),
+      ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+    }),
   });
   return parseJsonOrThrow<ServerUpgradeResponse>(res);
 }
@@ -762,10 +909,18 @@ export async function claimServerDailyRewardApi(
 export async function claimServerTaskRewardApi(
   userToken: string,
   taskId: string,
+  options?: { proofNote?: string; verificationCode?: string },
 ): Promise<ServerTaskClaimResponse> {
   const res = await fetch(`/api/game/tasks/${encodeURIComponent(taskId)}/claim`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${userToken}` },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${userToken}`,
+    },
+    body: JSON.stringify({
+      proofNote: options?.proofNote,
+      verificationCode: options?.verificationCode,
+    }),
   });
   return parseJsonOrThrow<ServerTaskClaimResponse>(res);
 }
@@ -907,14 +1062,33 @@ export async function retryAdminRewardAnnouncementApi(
 export type DynamicTaskType =
   | 'telegram_channel'
   | 'telegram_group'
-  | 'instagram'
+  | 'telegram_discussion'
+  | 'youtube_subscribe'
+  | 'youtube_like'
+  | 'youtube_watch'
   | 'youtube'
+  | 'instagram_follow'
+  | 'instagram_like'
+  | 'instagram_visit'
+  | 'instagram'
+  | 'tiktok_follow'
+  | 'tiktok_like'
+  | 'tiktok_watch'
+  | 'website_visit'
+  | 'invite_friends'
   | 'tap_milestone'
   | 'custom';
 
 export type DynamicTaskCategory = 'barchasi' | 'ijtimoiy' | 'faollik';
 
-export type DynamicTaskVerificationMethod = 'telegram_member' | 'tap_milestone' | 'link_visit';
+export type DynamicTaskVerificationMethod =
+  | 'telegram_member'
+  | 'tap_milestone'
+  | 'referral_milestone'
+  | 'manual_approval'
+  | 'verification_code';
+
+export type DynamicTaskSubmissionStatus = 'none' | 'pending' | 'approved' | 'rejected';
 
 export interface UserDynamicTask {
   id: string;
@@ -927,9 +1101,19 @@ export interface UserDynamicTask {
   telegramTarget: string | null;
   verificationMethod: DynamicTaskVerificationMethod;
   targetTaps: number | null;
+  targetReferrals: number | null;
+  requiresVerificationCode: boolean;
   displayOrder: number;
   isCompleted: boolean;
   claimedAt: string | null;
+  submissionStatus: DynamicTaskSubmissionStatus;
+  submissionAdminNote: string | null;
+  submissionUpdatedAt: string | null;
+}
+
+export interface UserDynamicTasksResponse {
+  tasks: UserDynamicTask[];
+  validReferralCount: number;
 }
 
 export interface AdminDynamicTask {
@@ -943,10 +1127,13 @@ export interface AdminDynamicTask {
   telegramTarget: string | null;
   verificationMethod: DynamicTaskVerificationMethod;
   targetTaps: number | null;
+  targetReferrals: number | null;
+  verificationCode: string | null;
   displayOrder: number;
   isActive: boolean;
   isArchived: boolean;
   completedCount: number;
+  pendingCount: number;
   totalDistributed: number;
   createdAt: string;
   updatedAt: string;
@@ -958,10 +1145,42 @@ export interface AdminTasksOverviewResponse {
     activeTasks: number;
     inactiveTasks: number;
     archivedTasks: number;
+    pendingSubmissions: number;
     totalCompletions: number;
     totalDistributed: number;
   };
   tasks: AdminDynamicTask[];
+}
+
+export interface AdminTaskClaimEntry {
+  id: string;
+  taskId: string;
+  taskTitle: string;
+  userId: string;
+  telegramId: string | null;
+  firstName: string;
+  username: string | null;
+  amount: number;
+  claimedAt: string;
+}
+
+export interface AdminTaskSubmissionEntry {
+  id: string;
+  taskId: string;
+  taskTitle: string;
+  taskType: DynamicTaskType;
+  rewardAmount: number;
+  userId: string;
+  telegramId: string | null;
+  firstName: string;
+  username: string | null;
+  status: 'pending' | 'approved' | 'rejected';
+  proofNote: string;
+  adminNote: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AdminTaskPayload {
@@ -972,7 +1191,10 @@ export interface AdminTaskPayload {
   rewardAmount: number;
   targetUrl?: string | null;
   telegramTarget?: string | null;
+  verificationMethod?: DynamicTaskVerificationMethod;
   targetTaps?: number | null;
+  targetReferrals?: number | null;
+  verificationCode?: string | null;
   displayOrder?: number;
   isActive?: boolean;
 }
@@ -1022,11 +1244,11 @@ export function openSafeTaskUrl(url: string): void {
 
 export async function fetchUserDynamicTasks(
   userToken: string,
-): Promise<{ tasks: UserDynamicTask[] }> {
+): Promise<UserDynamicTasksResponse> {
   const res = await fetch('/api/game/tasks', {
     headers: { Authorization: `Bearer ${userToken}` },
   });
-  return parseJsonOrThrow<{ tasks: UserDynamicTask[] }>(res);
+  return parseJsonOrThrow<UserDynamicTasksResponse>(res);
 }
 
 export async function fetchAdminTasks(adminToken: string): Promise<AdminTasksOverviewResponse> {
@@ -1034,6 +1256,77 @@ export async function fetchAdminTasks(adminToken: string): Promise<AdminTasksOve
     headers: { Authorization: `Bearer ${adminToken}` },
   });
   return parseJsonOrThrow<AdminTasksOverviewResponse>(res);
+}
+
+export async function fetchAdminTaskClaims(
+  adminToken: string,
+  taskId?: string,
+): Promise<{ claims: AdminTaskClaimEntry[] }> {
+  const qs = taskId ? `?taskId=${encodeURIComponent(taskId)}` : '';
+  const res = await fetch(`/api/admin/tasks/claims${qs}`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  return parseJsonOrThrow<{ claims: AdminTaskClaimEntry[] }>(res);
+}
+
+export async function fetchAdminTaskSubmissions(
+  adminToken: string,
+  status: 'all' | 'pending' | 'approved' | 'rejected' = 'pending',
+): Promise<{ submissions: AdminTaskSubmissionEntry[] }> {
+  const res = await fetch(
+    `/api/admin/tasks/submissions?status=${encodeURIComponent(status)}`,
+    {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    },
+  );
+  return parseJsonOrThrow<{ submissions: AdminTaskSubmissionEntry[] }>(res);
+}
+
+export async function approveAdminTaskSubmissionApi(
+  adminToken: string,
+  submissionId: string,
+  adminNote?: string,
+): Promise<{
+  ok: true;
+  submissionId: string;
+  taskId: string;
+  taskTitle: string;
+  userId: string;
+  rewardAmount: number;
+  newBalance: number;
+  newTotalEarned: number;
+}> {
+  const res = await fetch(
+    `/api/admin/tasks/submissions/${encodeURIComponent(submissionId)}/approve`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ adminNote }),
+    },
+  );
+  return parseJsonOrThrow(res);
+}
+
+export async function rejectAdminTaskSubmissionApi(
+  adminToken: string,
+  submissionId: string,
+  adminNote?: string,
+): Promise<{ ok: true; submissionId: string; taskId: string; userId: string }> {
+  const res = await fetch(
+    `/api/admin/tasks/submissions/${encodeURIComponent(submissionId)}/reject`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ adminNote }),
+    },
+  );
+  return parseJsonOrThrow(res);
 }
 
 export async function createAdminTaskApi(
@@ -1119,5 +1412,401 @@ export async function reorderAdminTasksApi(
   });
   return parseJsonOrThrow<{ ok: true }>(res);
 }
+
+// --- ADMIN SIMPLE STATISTICS API (Telegram Admin ID 1011130669 ONLY) ---
+
+export interface AdminStatisticsResponse {
+  totalRegisteredUsers: number | null;
+  newUsersToday: number | null;
+  activeUsersLast7Days: number | null;
+  totalRealReferrals: number | null;
+  totalCompletedTasks: number | null;
+  generatedAt: string;
+  timezone: 'UTC+5';
+}
+
+export async function fetchAdminStatistics(
+  adminToken: string,
+): Promise<AdminStatisticsResponse> {
+  const res = await fetch('/api/admin/statistics', {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  return parseJsonOrThrow<AdminStatisticsResponse>(res);
+}
+
+// --- ADMIN NOTIFICATIONS API (Telegram Admin ID 1011130669 ONLY) ---
+
+export interface AdminNotificationRecipient {
+  id: string;
+  telegramId: string;
+  firstName: string;
+  username: string | null;
+  balance: number;
+  levelName: string;
+  isBlocked: boolean;
+}
+
+export interface AdminNotificationCampaign {
+  id: string;
+  idempotencyKey: string;
+  adminTelegramId: string;
+  audience: 'all' | 'selected';
+  title: string | null;
+  message: string;
+  includeOpenAppButton: boolean;
+  status: 'sending' | 'completed' | 'failed';
+  totalTargeted: number;
+  processedCount: number;
+  sentCount: number;
+  failedCount: number;
+  blockedCount: number;
+  notStartedCount: number;
+  skippedBlockedCount: number;
+  createdAt: string;
+  completedAt: string | null;
+  errorSummary: string | null;
+}
+
+export interface AdminNotificationsOverviewResponse {
+  botConfigured: boolean;
+  eligibleUsersCount: number;
+  blockedUsersCount: number;
+  recentAutoNotificationsCount: number;
+  history: AdminNotificationCampaign[];
+}
+
+export interface SendAdminNotificationResponse {
+  ok: true;
+  duplicate: boolean;
+  campaign: AdminNotificationCampaign;
+}
+
+export async function fetchAdminNotificationsOverview(
+  adminToken: string,
+): Promise<AdminNotificationsOverviewResponse> {
+  const res = await fetch('/api/admin/notifications/overview', {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  return parseJsonOrThrow<AdminNotificationsOverviewResponse>(res);
+}
+
+export async function searchAdminNotificationRecipients(
+  adminToken: string,
+  query: string,
+): Promise<{
+  recipients: AdminNotificationRecipient[];
+  totalEligible: number;
+  blockedCount: number;
+}> {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set('q', query.trim());
+  const qs = params.toString();
+  const res = await fetch(`/api/admin/notifications/recipients${qs ? `?${qs}` : ''}`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  return parseJsonOrThrow<{
+    recipients: AdminNotificationRecipient[];
+    totalEligible: number;
+    blockedCount: number;
+  }>(res);
+}
+
+export async function fetchAdminNotificationCampaign(
+  adminToken: string,
+  campaignId: string,
+): Promise<{ campaign: AdminNotificationCampaign }> {
+  const res = await fetch(`/api/admin/notifications/${encodeURIComponent(campaignId)}`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  return parseJsonOrThrow<{ campaign: AdminNotificationCampaign }>(res);
+}
+
+export async function sendAdminNotificationApi(
+  adminToken: string,
+  payload: {
+    audience: 'all' | 'selected';
+    recipientUserIds?: string[];
+    title?: string | null;
+    message: string;
+    includeOpenAppButton?: boolean;
+    idempotencyKey: string;
+  },
+): Promise<SendAdminNotificationResponse> {
+  const res = await fetch('/api/admin/notifications/send', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<SendAdminNotificationResponse>(res);
+}
+
+// --- COIN TRANSACTION HISTORY ("Coin tarixi") API ---
+
+export type CoinTransactionFilter =
+  | 'all'
+  | 'income'
+  | 'expense'
+  | 'referral'
+  | 'task'
+  | 'other';
+
+export type CoinTransactionCategory =
+  | 'tap'
+  | 'referral'
+  | 'task'
+  | 'daily'
+  | 'achievement'
+  | 'admin_reward'
+  | 'upgrade'
+  | 'adjustment';
+
+export interface CoinTransactionItem {
+  id: string;
+  txType: 'income' | 'expense';
+  category: CoinTransactionCategory;
+  categoryLabel: string;
+  amount: number;
+  balanceAfter: number | null;
+  description: string;
+  reason: string;
+  createdAt: string;
+  isHistoricalLegacy: boolean;
+}
+
+export interface CoinHistorySummary {
+  currentBalance: number;
+  totalReceived: number;
+  totalSpent: number;
+  transactionCount: number;
+  postResetReceived: number;
+  postResetSpent: number;
+  untrackedDelta: number;
+  globalBalanceResetAt: string | null;
+  historicalNote: string | null;
+}
+
+export interface CoinHistoryCounts {
+  all: number;
+  income: number;
+  expense: number;
+  referral: number;
+  task: number;
+  other: number;
+}
+
+export interface UserCoinHistoryResponse {
+  summary: CoinHistorySummary;
+  filter: CoinTransactionFilter;
+  counts: CoinHistoryCounts;
+  items: CoinTransactionItem[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+export async function fetchUserCoinHistory(
+  userToken: string,
+  params?: {
+    filter?: CoinTransactionFilter;
+    page?: number;
+    limit?: number;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<UserCoinHistoryResponse> {
+  const qs = new URLSearchParams();
+  if (params?.filter) qs.set('filter', params.filter);
+  if (params?.page) qs.set('page', String(params.page));
+  if (params?.limit) qs.set('limit', String(params.limit));
+  qs.set('_t', String(Date.now()));
+
+  const res = await fetch(`/api/transactions/history?${qs.toString()}`, {
+    method: 'GET',
+    cache: 'no-store',
+    signal: options?.signal,
+    headers: {
+      Authorization: `Bearer ${userToken}`,
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
+    },
+  });
+  return parseJsonOrThrow<UserCoinHistoryResponse>(res);
+}
+
+// --- ADMIN ANTI-FRAUD & SUSPICIOUS ACTIVITY PANEL API (Telegram ID 1011130669 ONLY) ---
+
+export type FraudRiskLevel = 'low' | 'medium' | 'high';
+export type FraudReviewStatus =
+  | 'none'
+  | 'pending'
+  | 'reviewed'
+  | 'dismissed'
+  | 'restricted'
+  | 'restored';
+
+export interface AdminFraudSignalItem {
+  id: string;
+  signalCode: string;
+  category: string;
+  severity: FraudRiskLevel;
+  points: number;
+  description: string;
+  occurrenceCount: number;
+  status: 'open' | 'reviewed' | 'dismissed';
+  firstDetectedAt: string;
+  lastDetectedAt: string;
+  evidence: Record<string, unknown>;
+}
+
+export interface AdminFraudCaseRecord {
+  userId: string;
+  displayName: string;
+  username: string | null;
+  telegramId: string | null;
+  isTelegramVerified: boolean;
+  status: 'active' | 'flagged' | 'suspended' | 'removed';
+  riskScore: number;
+  riskLevel: FraudRiskLevel;
+  reviewStatus: FraudReviewStatus;
+  detectedAt: string | null;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+  rewardRestriction: RewardRestrictionNotice | null;
+  flagReasons: AdminFlagReason[];
+  signals: AdminFraudSignalItem[];
+  activitySummary: {
+    balance: number;
+    totalEarned: number;
+    totalTaps: number;
+    dailyStreak: number;
+    totalReferrals: number;
+    creditedReferrals: number;
+    totalClaimsCount: number;
+    createdAt: string;
+    lastActiveAt: string;
+  };
+}
+
+export interface AdminFraudCasesOverviewResponse {
+  thresholds: {
+    lowMax: number;
+    mediumMin: number;
+    highMin: number;
+  };
+  tapLimits: {
+    rateWindowMs: number;
+    maxRequestsPerWindow: number;
+    maxTapsPer60s: number;
+    impossibleVelocityTapsPerSec: number;
+    botTimingMinSamples: number;
+    botTimingMaxStdDevMs: number;
+  };
+  referralLimits: {
+    burstWindowShortMs: number;
+    burstShortCount: number;
+    burstWindowHourMs: number;
+    burstHourCount: number;
+    sharedDeviceInfoPoints: number;
+  };
+  counts: {
+    totalCases: number;
+    pending: number;
+    reviewed: number;
+    dismissed: number;
+    restricted: number;
+    restored: number;
+    highRisk: number;
+    mediumRisk: number;
+    lowRisk: number;
+  };
+  cases: AdminFraudCaseRecord[];
+}
+
+export async function fetchAdminFraudCases(
+  adminToken: string,
+): Promise<AdminFraudCasesOverviewResponse> {
+  const res = await fetch('/api/admin/fraud/cases?_t=' + String(Date.now()), {
+    cache: 'no-store',
+    headers: {
+      Authorization: `Bearer ${adminToken}`,
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+    },
+  });
+  return parseJsonOrThrow<AdminFraudCasesOverviewResponse>(res);
+}
+
+export async function markFraudCaseReviewedApi(
+  adminToken: string,
+  userId: string,
+  note?: string,
+): Promise<{ ok: true }> {
+  const res = await fetch(`/api/admin/fraud/cases/${encodeURIComponent(userId)}/review`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ note }),
+  });
+  return parseJsonOrThrow<{ ok: true }>(res);
+}
+
+export async function dismissFraudCaseApi(
+  adminToken: string,
+  userId: string,
+  note?: string,
+): Promise<{ ok: true }> {
+  const res = await fetch(`/api/admin/fraud/cases/${encodeURIComponent(userId)}/dismiss`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ note }),
+  });
+  return parseJsonOrThrow<{ ok: true }>(res);
+}
+
+export async function restrictFraudCaseApi(
+  adminToken: string,
+  userId: string,
+  reason: string,
+  durationHours: number,
+): Promise<{ ok: true; restrictedUntil: string }> {
+  const res = await fetch(`/api/admin/fraud/cases/${encodeURIComponent(userId)}/restrict`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ confirmed: true, reason, durationHours }),
+  });
+  return parseJsonOrThrow<{ ok: true; restrictedUntil: string }>(res);
+}
+
+export async function restoreFraudCaseApi(
+  adminToken: string,
+  userId: string,
+  note?: string,
+): Promise<{ ok: true }> {
+  const res = await fetch(`/api/admin/fraud/cases/${encodeURIComponent(userId)}/restore`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ confirmed: true, note }),
+  });
+  return parseJsonOrThrow<{ ok: true }>(res);
+}
+
+
+
+
 
 

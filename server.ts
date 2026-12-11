@@ -9,7 +9,6 @@ import { closePool, db, isTransientDbError, withDbRetry } from './src/db/index.t
 import {
   assignReferralAtomically,
   buildReferralLink,
-  getOrCreateFirebaseUser,
   getOrCreateVerifiedTelegramUser,
   getUserById,
   getUserReferralSummary,
@@ -17,27 +16,55 @@ import {
   PRIMARY_ADMIN_TELEGRAM_ID,
 } from './src/db/repository.ts';
 import {
+  buildAuthoritativeGameStateFromUser,
   claimServerDailyReward,
   getAuthoritativeGameState,
   processAuthoritativeTaps,
   purchaseServerUpgrade,
-  syncUserEnergyOnly,
   useServerFreeEnergyRefill,
   type UpgradeType,
 } from './src/db/gameEngine.ts';
 import {
+  getRealLeaderboard,
+  getServerPlayerLevel,
+  type LeaderboardMode,
+} from './src/db/leaderboard.ts';
+import { getUserReferralStatistics } from './src/db/referralStats.ts';
+import {
+  getUserCoinTransactionHistory,
+  normalizeCoinHistoryFilter,
+} from './src/db/coinHistory.ts';
+import { getAdminStatistics } from './src/db/adminStats.ts';
+import {
+  checkAndNotifyLeaderboardRankChanges,
+  createAndRunAdminBroadcast,
+  dispatchDailyRewardEligibilityNotifications,
+  getAdminNotificationCampaign,
+  getAdminNotificationsOverview,
+  notifyAchievementBadgeEarned,
+  notifyNewTaskAvailable,
+  notifyReferralRewardReceived,
+  searchEligibleNotificationRecipients,
+} from './src/db/notifications.ts';
+import {
+  approveTaskSubmission,
   archiveAdminTask,
   claimDynamicTaskReward,
   createAdminTask,
   getAdminTasksOverview,
+  listActiveTasksForPreviewDemo,
   listActiveTasksForUser,
+  listTaskClaimsForAdmin,
+  listTaskSubmissionsForAdmin,
   normalizeTaskInput,
+  rejectTaskSubmission,
   reorderAdminTasks,
   restoreAdminTask,
   toggleAdminTaskActive,
   updateAdminTask,
   type TaskCategory,
   type TaskType,
+  type TaskVerificationMethod,
 } from './src/db/tasks.ts';
 import { adminAuditLogs, referrals, users } from './src/db/schema.ts';
 import {
@@ -51,17 +78,27 @@ import {
   createSponsorChannel,
   getAdminSponsorsOverview,
   listActiveSponsorChannelsForUser,
+  listActiveSponsorChannelsPublic,
   normalizeSponsorChannelInput,
   restoreSponsorChannel,
   updateSponsorChannel,
   verifyAndClaimSponsorChannel,
 } from './src/db/sponsors.ts';
-import { type FirebaseAuthRequest, requireFirebaseAuth } from './src/middleware/auth.ts';
 import {
   logAdminAction,
   recalculateReferralStatsAndRewards,
   runFakeUserAudit,
 } from './server/fraudAudit.ts';
+import {
+  applyTemporaryRewardRestriction,
+  cleanupExpiredTapRateWindows,
+  computeRiskLevel,
+  dismissFraudCase,
+  getActiveRewardRestriction,
+  getAdminFraudCasesOverview,
+  markFraudCaseReviewed,
+  restoreFraudRestrictedAccess,
+} from './server/antiFraud.ts';
 import {
   type SessionPayload,
   signSessionToken,
@@ -81,15 +118,99 @@ import {
   type TelegramUpdate,
 } from './server/telegramBot.ts';
 
+import {
+  PREVIEW_DEMO_USER_ID,
+  claimDemoDailyReward,
+  claimDemoTapMilestoneTask,
+  createPreviewDemoSid,
+  getDemoCoinHistory,
+  getDemoGameState,
+  initPreviewDemoSession,
+  isIsolatedPreviewDemoSession,
+  processDemoTaps,
+  purchaseDemoUpgrade,
+  useDemoFreeEnergyRefill,
+  type DemoUpgradeType,
+} from './server/previewDemo.ts';
+
 interface AuthedRequest extends Request {
   session?: SessionPayload;
 }
 
+/**
+ * Resolves the client IP safely behind reverse proxies (Cloud Run / GFE).
+ * With `trust proxy` = 1, `req.ip` uses the rightmost proxy-appended hop rather
+ * than client-spoofable leading `X-Forwarded-For` values.
+ */
+function extractClientIp(req: Request): string {
+  const raw = req.ip || req.socket.remoteAddress || 'local';
+  const normalized = String(raw).replace(/^::ffff:/, '').trim();
+  return normalized.slice(0, 64) || 'local';
+}
+
+interface IpRateBucket {
+  count: number;
+  resetAt: number;
+}
+
+function createIpRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  maxEntries?: number;
+}) {
+  const buckets = new Map<string, IpRateBucket>();
+  const maxEntries = options.maxEntries ?? 5000;
+
+  const pruneIfNeeded = (now: number) => {
+    if (buckets.size < maxEntries) return;
+    for (const [key, bucket] of buckets.entries()) {
+      if (bucket.resetAt <= now) {
+        buckets.delete(key);
+      }
+    }
+    if (buckets.size >= maxEntries) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey !== undefined) buckets.delete(oldestKey);
+    }
+  };
+
+  return {
+    consume(ip: string): { allowed: true } | { allowed: false; retryAfterSec: number } {
+      const now = Date.now();
+      const existing = buckets.get(ip);
+      if (!existing || existing.resetAt <= now) {
+        pruneIfNeeded(now);
+        buckets.set(ip, { count: 1, resetAt: now + options.windowMs });
+        return { allowed: true };
+      }
+      if (existing.count >= options.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+        return { allowed: false, retryAfterSec };
+      }
+      existing.count += 1;
+      return { allowed: true };
+    },
+    isBlocked(ip: string): { blocked: false } | { blocked: true; retryAfterSec: number } {
+      const now = Date.now();
+      const existing = buckets.get(ip);
+      if (!existing || existing.resetAt <= now) {
+        if (existing) buckets.delete(ip);
+        return { blocked: false };
+      }
+      if (existing.count >= options.maxRequests) {
+        return {
+          blocked: true,
+          retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+        };
+      }
+      return { blocked: false };
+    },
+  };
+}
+
 function hashDeviceFingerprint(req: Request): string {
   const ua = String(req.headers['user-agent'] ?? 'unknown').slice(0, 200);
-  const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? 'local')
-    .split(',')[0]
-    .trim();
+  const ip = extractClientIp(req);
   return crypto.createHash('sha256').update(`${ip}|${ua}`).digest('hex').slice(0, 24);
 }
 
@@ -105,8 +226,69 @@ function requireUser(req: AuthedRequest, res: Response, next: NextFunction) {
     res.status(401).json({ error: 'Avtorizatsiya talab qilinadi' });
     return;
   }
+  if (payload.verified !== true && !isIsolatedPreviewDemoSession(payload)) {
+    res.status(403).json({
+      error:
+        'Tasdiqlanmagan sessiya taqiqlangan. Ilovani Telegram Mini App (@tapcoin_app_bot) orqali oching',
+    });
+    return;
+  }
   req.session = payload;
   next();
+}
+
+/**
+ * Enforces verified Telegram user rules on an already-verified per-request session payload.
+ * Never caches tokens across requests.
+ */
+function enforceVerifiedUserPayload(
+  payload: SessionPayload | null,
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction,
+) {
+  if (!payload || payload.role !== 'user') {
+    res.status(401).json({ error: 'Avtorizatsiya talab qilinadi' });
+    return;
+  }
+  if (payload.verified !== true || payload.sub === PREVIEW_DEMO_USER_ID) {
+    res.status(403).json({
+      error:
+        "Preview/demo sessiyasida balans va ma'lumotlarni o'zgartirish taqiqlangan. Ilovani Telegram Mini App (@tapcoin_app_bot) orqali oching",
+    });
+    return;
+  }
+  req.session = payload;
+  next();
+}
+
+/**
+ * Strictly requires a cryptographically verified Telegram user session for all
+ * state-mutating operations (taps, upgrades, claims, referrals, sponsor verification).
+ * Unverified preview/demo sessions (verified=false) are always rejected with 403.
+ */
+function requireVerifiedUser(req: AuthedRequest, res: Response, next: NextFunction) {
+  const payload = verifySessionToken(extractBearer(req));
+  enforceVerifiedUserPayload(payload, req, res, next);
+}
+
+/**
+ * Allows ONLY isolated non-production Preview Demo sessions (handled strictly in memory)
+ * or cryptographically verified Telegram sessions. Never grants write access to real DB users
+ * for any unverified session.
+ */
+function requireVerifiedUserOrPreviewDemo(req: AuthedRequest, res: Response, next: NextFunction) {
+  const payload = verifySessionToken(extractBearer(req));
+  if (!payload || payload.role !== 'user') {
+    res.status(401).json({ error: 'Avtorizatsiya talab qilinadi' });
+    return;
+  }
+  if (isIsolatedPreviewDemoSession(payload)) {
+    req.session = payload;
+    next();
+    return;
+  }
+  enforceVerifiedUserPayload(payload, req, res, next);
 }
 
 /**
@@ -131,7 +313,65 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
 export function createApiApp() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('etag', false);
+  app.set('trust proxy', 1);
+
+  const isProdCsp = process.env.NODE_ENV === 'production';
+  const contentSecurityPolicy = [
+    "default-src 'self'",
+    `script-src 'self' https://telegram.org${isProdCsp ? '' : " 'unsafe-inline'"}`,
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    "connect-src 'self' https://telegram.org https://*.telegram.org",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+
+  // HTTP Security Headers compatible with Telegram Mini App WebView & embedded preview
+  // (explicitly omits X-Frame-Options / restrictive frame-ancestors)
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Content-Security-Policy', contentSecurityPolicy);
+    next();
+  });
+
   app.use(express.json({ limit: '128kb' }));
+
+  let lastRankNotificationCheckMs = 0;
+  const triggerThrottledRankCheck = () => {
+    if (process.env.NODE_ENV !== 'production') return;
+    if (!(process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '')) return;
+    const nowMs = Date.now();
+    if (nowMs - lastRankNotificationCheckMs < 10 * 60 * 1000) return;
+    lastRankNotificationCheckMs = nowMs;
+    void checkAndNotifyLeaderboardRankChanges().catch(() => {});
+  };
+
+  const triggerBadgeCheckIfCrossed = (
+    userId: string,
+    previousBalance: number,
+    newBalance: number,
+  ) => {
+    if (newBalance <= previousBalance) return;
+    const prevLevel = getServerPlayerLevel(previousBalance);
+    const nextLevel = getServerPlayerLevel(newBalance);
+    if (nextLevel.level <= prevLevel.level || nextLevel.level < 2) return;
+    void getUserById(userId)
+      .then((user) => {
+        if (!user) return;
+        return notifyAchievementBadgeEarned({
+          user,
+          previousBalance,
+          newBalance,
+        });
+      })
+      .catch(() => {});
+    triggerThrottledRankCheck();
+  };
 
   // Return clean 400 JSON for malformed JSON payloads instead of crashing or leaking stack traces
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -240,7 +480,38 @@ export function createApiApp() {
   });
 
   // --- AUTH: Server-side Telegram WebApp initData verification ---
+  // Safe per-IP rate limits calibrated for shared mobile carrier NAT / Telegram WebView:
+  // - 30 auth requests / 60s per IP prevents flood abuse without blocking legitimate CGNAT users
+  // - 15 invalid initData failures / 15m per IP stops signature fuzzing without affecting valid users
+  const telegramAuthRateLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+  });
+  const telegramAuthFailureLimiter = createIpRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 15,
+  });
+
   app.post('/api/auth/telegram', async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req);
+    const generalLimit = telegramAuthRateLimiter.consume(clientIp);
+    if (!generalLimit.allowed) {
+      res.setHeader('Retry-After', String(generalLimit.retryAfterSec));
+      res.status(429).json({
+        error: "Juda ko'p kirish so'rovlari yuborildi. Birozdan so'ng qayta urinib ko'ring",
+      });
+      return;
+    }
+
+    const failureBlock = telegramAuthFailureLimiter.isBlocked(clientIp);
+    if (failureBlock.blocked) {
+      res.setHeader('Retry-After', String(failureBlock.retryAfterSec));
+      res.status(429).json({
+        error: "Juda ko'p noto'g'ri avtorizatsiya urinishi. 15 daqiqadan so'ng qayta urinib ko'ring",
+      });
+      return;
+    }
+
     try {
       const body = (req.body ?? {}) as { initData?: unknown };
       const initData = typeof body.initData === 'string' ? body.initData.trim() : '';
@@ -250,6 +521,15 @@ export function createApiApp() {
       if (initData.length > 0) {
         const verified = verifyTelegramInitData(initData, botToken);
         if (!verified.ok) {
+          const failureStatus = telegramAuthFailureLimiter.consume(clientIp);
+          if (!failureStatus.allowed) {
+            res.setHeader('Retry-After', String(failureStatus.retryAfterSec));
+            res.status(429).json({
+              error:
+                "Juda ko'p noto'g'ri avtorizatsiya urinishi. 15 daqiqadan so'ng qayta urinib ko'ring",
+            });
+            return;
+          }
           res.status(401).json({ error: verified.error });
           return;
         }
@@ -257,13 +537,15 @@ export function createApiApp() {
         const tg = verified.data;
         const fp = hashDeviceFingerprint(req);
 
-        const { user: initialUser, isNew } = await getOrCreateVerifiedTelegramUser({
-          telegramId: tg.telegramId,
-          username: tg.username,
-          firstName: tg.firstName,
-          isPremium: tg.isPremium,
-          deviceFingerprint: fp,
-        });
+        const { user: initialUser, isNew, energyRegenerated } =
+          await getOrCreateVerifiedTelegramUser({
+            telegramId: tg.telegramId,
+            username: tg.username,
+            firstName: tg.firstName,
+            isPremium: tg.isPremium,
+            deviceFingerprint: fp,
+            syncEnergyOnLogin: true,
+          });
 
         let user = initialUser;
 
@@ -282,13 +564,31 @@ export function createApiApp() {
             };
             const refreshed = await getUserById(user.id);
             if (refreshed) user = refreshed;
+            void getUserById(assign.referrerUserId)
+              .then((referrer) => {
+                if (!referrer) return;
+                void notifyReferralRewardReceived({
+                  referrerUser: referrer,
+                  referredUserId: user.id,
+                  referredFirstName: user.firstName,
+                  rewardAmount: assign.rewardAmount,
+                }).catch(() => {});
+                triggerBadgeCheckIfCrossed(
+                  referrer.id,
+                  referrer.balance - assign.rewardAmount,
+                  referrer.balance,
+                );
+              })
+              .catch(() => {});
           }
         }
 
-        const syncedEnergy = await syncUserEnergyOnly(user.id);
-        if (syncedEnergy?.user) {
-          user = syncedEnergy.user;
-        }
+        const loginNow = new Date();
+        const gameState = await buildAuthoritativeGameStateFromUser(
+          user,
+          energyRegenerated,
+          loginNow,
+        );
 
         const isAdmin = isAuthorizedAdminTelegramId(user.telegramId);
         const token = signSessionToken({
@@ -323,67 +623,66 @@ export function createApiApp() {
             rechargeRate: user.rechargeRate,
             tapPower: user.tapPower,
             energyUpdatedAt: user.energyUpdatedAt.toISOString(),
-            serverTime: new Date().toISOString(),
+            serverTime: loginNow.toISOString(),
             status: user.status,
+            rewardRestriction: gameState.rewardRestriction ?? null,
           },
+          gameState,
         });
         return;
       }
 
       // Case 2: No initData supplied
-      if (botToken.length > 0 && process.env.NODE_ENV === 'production') {
+      if (process.env.NODE_ENV === 'production') {
         res.status(401).json({
           error: 'Ilovani faqat Telegram Mini App (@tapcoin_app_bot) orqali oching',
         });
         return;
       }
 
-      // Non-production browser preview fallback: read-only demo player usr_primary (NEVER admin)
-      let previewUser = await getUserById('usr_primary');
-      if (!previewUser || previewUser.status === 'removed') {
-        res.status(404).json({ error: 'Foydalanuvchi topilmadi' });
-        return;
-      }
-
-      const syncedPreview = await syncUserEnergyOnly(previewUser.id);
-      if (syncedPreview?.user) {
-        previewUser = syncedPreview.user;
-      }
-
+      // Non-production browser preview fallback: strictly isolated in-memory demo profile
+      // (verified=false + demoSid, NEVER uses usr_primary or any real DB account, NEVER writes to PostgreSQL)
+      const demoSid = createPreviewDemoSid();
+      const demoNow = new Date();
+      initPreviewDemoSession(demoSid, demoNow);
+      const demoGameState = getDemoGameState(demoSid, demoNow);
       const token = signSessionToken({
-        sub: previewUser.id,
+        sub: PREVIEW_DEMO_USER_ID,
         role: 'user',
-        telegramId: previewUser.telegramId ?? undefined,
         verified: false,
+        demoSid,
       });
 
       res.json({
         token,
         mode: 'preview_session',
+        demoMode: true,
         botTokenConfigured: botToken.length > 0,
         isNewUser: false,
         user: {
-          id: previewUser.id,
-          telegramId: previewUser.telegramId,
-          username: previewUser.username,
-          firstName: previewUser.firstName,
-          isPremium: previewUser.isPremium,
-          isTelegramVerified: previewUser.isTelegramVerified,
+          id: PREVIEW_DEMO_USER_ID,
+          telegramId: null,
+          username: 'demo_preview',
+          firstName: 'Demo Preview',
+          isPremium: false,
+          isTelegramVerified: false,
           isAdmin: false,
-          referralCode: previewUser.referralCode,
-          referralLink: buildReferralLink(previewUser.referralCode),
-          balance: previewUser.balance,
-          totalEarned: previewUser.totalEarned,
-          totalTaps: previewUser.totalTaps,
-          referralEarnings: previewUser.referralEarnings,
-          energy: previewUser.energy,
-          maxEnergy: previewUser.maxEnergy,
-          rechargeRate: previewUser.rechargeRate,
-          tapPower: previewUser.tapPower,
-          energyUpdatedAt: previewUser.energyUpdatedAt.toISOString(),
-          serverTime: new Date().toISOString(),
-          status: previewUser.status,
+          referralCode: 'DEMO0000',
+          referralLink: 'https://t.me/tapcoin_app_bot',
+          balance: demoGameState.balance,
+          totalEarned: demoGameState.totalEarned,
+          totalTaps: demoGameState.totalTaps,
+          referralEarnings: 0,
+          energy: demoGameState.energy,
+          maxEnergy: demoGameState.maxEnergy,
+          rechargeRate: demoGameState.rechargeRate,
+          tapPower: demoGameState.tapPower,
+          energyUpdatedAt: demoGameState.energyUpdatedAt,
+          serverTime: demoGameState.serverTime,
+          status: 'active',
+          rewardRestriction: null,
         },
+        gameState: demoGameState,
       });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Avtorizatsiya xatosi';
@@ -391,66 +690,15 @@ export function createApiApp() {
     }
   });
 
-  // --- AUTH: Firebase Google Sign-In verification (linked to Cloud SQL PostgreSQL) ---
-  app.post(
-    '/api/auth/google',
-    requireFirebaseAuth,
-    async (req: FirebaseAuthRequest, res: Response) => {
-      try {
-        const fbUser = req.firebaseUser!;
-        let user = await getOrCreateFirebaseUser({
-          uid: fbUser.uid,
-          email: fbUser.email ?? null,
-          displayName: fbUser.name ?? null,
-        });
-
-        const synced = await syncUserEnergyOnly(user.id);
-        if (synced?.user) {
-          user = synced.user;
-        }
-
-        const token = signSessionToken({
-          sub: user.id,
-          role: 'user',
-          verified: false,
-        });
-
-        res.json({
-          token,
-          mode: 'google_linked',
-          user: {
-            id: user.id,
-            telegramId: user.telegramId,
-            username: user.username,
-            firstName: user.firstName,
-            isPremium: user.isPremium,
-            isTelegramVerified: user.isTelegramVerified,
-            isAdmin: false,
-            referralCode: user.referralCode,
-            referralLink: buildReferralLink(user.referralCode),
-            balance: user.balance,
-            totalEarned: user.totalEarned,
-            totalTaps: user.totalTaps,
-            referralEarnings: user.referralEarnings,
-            energy: user.energy,
-            maxEnergy: user.maxEnergy,
-            rechargeRate: user.rechargeRate,
-            energyUpdatedAt: user.energyUpdatedAt.toISOString(),
-            status: user.status,
-          },
-        });
-      } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : 'Google avtorizatsiyasi xatosi';
-        res.status(500).json({ error: msg });
-      }
-    },
-  );
-
   // --- GAME STATE & SERVER-AUTHORITATIVE ENERGY / BALANCE ENDPOINTS ---
   // Offline energy regeneration is computed strictly from server timestamps in PostgreSQL
   // and NEVER alters coin balances, total_earned, referrals, or reward records.
   app.get('/api/game/state', requireUser, async (req: AuthedRequest, res: Response) => {
     try {
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        res.json(getDemoGameState(req.session!.demoSid!));
+        return;
+      }
       const state = await getAuthoritativeGameState(req.session!.sub);
       if (!state) {
         res.status(404).json({ error: 'Foydalanuvchi topilmadi' });
@@ -463,15 +711,33 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/game/tap', requireUser, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/game/tap', requireVerifiedUserOrPreviewDemo, async (req: AuthedRequest, res: Response) => {
     try {
       const body = (req.body ?? {}) as { count?: unknown; batchId?: unknown };
       const count = body.count === undefined ? 1 : Number(body.count);
       const batchId = typeof body.batchId === 'string' ? body.batchId : undefined;
+
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        const demoResult = processDemoTaps(req.session!.demoSid!, count, batchId);
+        if (!demoResult.ok) {
+          res.status(demoResult.status).json(demoResult);
+          return;
+        }
+        res.json(demoResult);
+        return;
+      }
+
       const result = await processAuthoritativeTaps(req.session!.sub, count, batchId);
       if (!result.ok) {
         res.status(result.status).json(result);
         return;
+      }
+      if (!result.deduplicated && result.coinsEarned > 0) {
+        triggerBadgeCheckIfCrossed(
+          req.session!.sub,
+          result.balance - result.coinsEarned,
+          result.balance,
+        );
       }
       res.json(result);
     } catch (error: unknown) {
@@ -480,8 +746,18 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/game/refill', requireUser, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/game/refill', requireVerifiedUserOrPreviewDemo, async (req: AuthedRequest, res: Response) => {
     try {
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        const demoResult = useDemoFreeEnergyRefill(req.session!.demoSid!);
+        if (!demoResult.ok) {
+          res.status(demoResult.status).json({ error: demoResult.error });
+          return;
+        }
+        res.json(demoResult);
+        return;
+      }
+
       const result = await useServerFreeEnergyRefill(req.session!.sub);
       if (!result.ok) {
         res.status(result.status).json({ error: result.error });
@@ -494,9 +770,13 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/game/upgrade', requireUser, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/game/upgrade', requireVerifiedUserOrPreviewDemo, async (req: AuthedRequest, res: Response) => {
     try {
-      const body = (req.body ?? {}) as { upgradeType?: unknown };
+      const body = (req.body ?? {}) as {
+        upgradeType?: unknown;
+        expectedLevel?: unknown;
+        idempotencyKey?: unknown;
+      };
       const upgradeType = String(body.upgradeType ?? '') as UpgradeType;
       if (
         upgradeType !== 'tap_power' &&
@@ -506,7 +786,33 @@ export function createApiApp() {
         res.status(400).json({ error: "Noto'g'ri kuchaytirgich turi" });
         return;
       }
-      const result = await purchaseServerUpgrade(req.session!.sub, upgradeType);
+
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        const demoResult = purchaseDemoUpgrade(
+          req.session!.demoSid!,
+          upgradeType as DemoUpgradeType,
+        );
+        if (!demoResult.ok) {
+          res.status(demoResult.status).json({ error: demoResult.error });
+          return;
+        }
+        res.json(demoResult);
+        return;
+      }
+
+      const expectedLevel =
+        typeof body.expectedLevel === 'number' && Number.isInteger(body.expectedLevel)
+          ? body.expectedLevel
+          : undefined;
+      const idempotencyKey =
+        typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : undefined;
+
+      const result = await purchaseServerUpgrade(req.session!.sub, upgradeType, new Date(), {
+        expectedLevel,
+        idempotencyKey,
+      });
       if (!result.ok) {
         res.status(result.status).json({ error: result.error });
         return;
@@ -518,12 +824,29 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/game/daily/claim', requireUser, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/game/daily/claim', requireVerifiedUserOrPreviewDemo, async (req: AuthedRequest, res: Response) => {
     try {
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        const demoResult = claimDemoDailyReward(req.session!.demoSid!);
+        if (!demoResult.ok) {
+          res.status(demoResult.status).json({ error: demoResult.error });
+          return;
+        }
+        res.json(demoResult);
+        return;
+      }
+
       const result = await claimServerDailyReward(req.session!.sub);
       if (!result.ok) {
         res.status(result.status).json({ error: result.error });
         return;
+      }
+      if (result.rewardAmount > 0) {
+        triggerBadgeCheckIfCrossed(
+          req.session!.sub,
+          result.balance - result.rewardAmount,
+          result.balance,
+        );
       }
       res.json(result);
     } catch (error: unknown) {
@@ -534,34 +857,82 @@ export function createApiApp() {
 
   app.get('/api/game/tasks', requireUser, async (req: AuthedRequest, res: Response) => {
     try {
-      const taskList = await listActiveTasksForUser(req.session!.sub);
-      res.json({ tasks: taskList });
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        const payload = await listActiveTasksForPreviewDemo();
+        const demoCompleted = new Set(getDemoGameState(req.session!.demoSid!).completedTasks);
+        res.json({
+          tasks: payload.tasks.map((t) =>
+            demoCompleted.has(t.id)
+              ? { ...t, isCompleted: true, submissionStatus: 'approved' as const }
+              : { ...t, isCompleted: false, submissionStatus: 'none' as const },
+          ),
+          validReferralCount: 0,
+        });
+        return;
+      }
+      const payload = await listActiveTasksForUser(req.session!.sub);
+      res.json(payload);
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : "Vazifalarni yuklashda xatolik";
       res.status(500).json({ error: msg });
     }
   });
 
-  app.post('/api/game/tasks/:taskId/claim', requireUser, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/game/tasks/:taskId/claim', requireVerifiedUserOrPreviewDemo, async (req: AuthedRequest, res: Response) => {
     try {
       const taskId = String(req.params.taskId ?? '').trim();
       if (!taskId) {
         res.status(400).json({ error: 'Vazifa identifikatori topilmadi' });
         return;
       }
+
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        const activePayload = await listActiveTasksForPreviewDemo();
+        const task = activePayload.tasks.find((t) => t.id === taskId);
+        if (!task) {
+          res.status(404).json({ error: 'Vazifa topilmadi' });
+          return;
+        }
+        const demoResult = claimDemoTapMilestoneTask(req.session!.demoSid!, task);
+        if (!demoResult.ok) {
+          res.status(demoResult.status).json({
+            error: demoResult.error,
+            alreadyClaimed: demoResult.alreadyClaimed ?? false,
+            pendingApproval: false,
+          });
+          return;
+        }
+        res.json(demoResult);
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const proofNote = typeof body.proofNote === 'string' ? body.proofNote : undefined;
+      const verificationCode =
+        typeof body.verificationCode === 'string' ? body.verificationCode : undefined;
       const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '';
       const result = await claimDynamicTaskReward({
         userId: req.session!.sub,
         sessionVerified: req.session!.verified === true,
         taskId,
         botToken,
+        proofNote,
+        verificationCode,
       });
       if (!result.ok) {
         res.status(result.status).json({
           error: result.error,
           alreadyClaimed: result.alreadyClaimed ?? false,
+          pendingApproval: result.pendingApproval ?? false,
         });
         return;
+      }
+      if (!result.pendingApproval && result.rewardAmount > 0) {
+        triggerBadgeCheckIfCrossed(
+          req.session!.sub,
+          result.balance - result.rewardAmount,
+          result.balance,
+        );
       }
       res.json(result);
     } catch (error: unknown) {
@@ -570,9 +941,93 @@ export function createApiApp() {
     }
   });
 
+  // --- COIN TRANSACTION HISTORY: Authenticated user ledger + deduplicated legacy claims ---
+  app.get('/api/transactions/history', requireUser, async (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+
+    try {
+      const requestedUserId =
+        typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+      if (requestedUserId && requestedUserId !== req.session!.sub) {
+        res.status(403).json({
+          error: "Faqat o'z TapCoin tranzaksiyalar tarixingizni ko'rishingiz mumkin",
+        });
+        return;
+      }
+
+      const parsePositiveInt = (val: unknown, fallback: number) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+      };
+
+      const filter = normalizeCoinHistoryFilter(req.query.filter);
+      const page = parsePositiveInt(req.query.page, 1);
+      const limit = parsePositiveInt(req.query.limit, 15);
+
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        res.json(getDemoCoinHistory(req.session!.demoSid!, { filter, page, limit }));
+        return;
+      }
+
+      const history = await getUserCoinTransactionHistory(req.session!.sub, {
+        filter,
+        page,
+        limit,
+      });
+
+      if (!history) {
+        res.status(404).json({ error: 'Foydalanuvchi topilmadi' });
+        return;
+      }
+
+      res.json(history);
+    } catch (error: unknown) {
+      const msg =
+        error instanceof Error ? error.message : 'Coin tarixini yuklashda xatolik';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // --- LEADERBOARD: Authoritative real verified PostgreSQL players only ---
+  app.get('/api/leaderboard', requireUser, async (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+    try {
+      const rawMode = String(req.query.mode ?? 'monthly').trim().toLowerCase();
+      const mode: LeaderboardMode = rawMode === 'all' ? 'all' : 'monthly';
+      const rawLimit = Number(req.query.limit ?? 100);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.floor(rawLimit)), 200) : 100;
+      const data = await getRealLeaderboard(req.session!.sub, mode, limit);
+      res.json(data);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Reyting jadvalini yuklashda xatolik';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // --- REFERRALS: Authenticated user referral details & verified code attribution ---
   app.get('/api/referrals/me', requireUser, async (req: AuthedRequest, res: Response) => {
     try {
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        res.json({
+          referralCode: 'DEMO0000',
+          referralLink: 'https://t.me/tapcoin_app_bot',
+          isTelegramVerified: false,
+          isAdmin: false,
+          referralEarnings: 0,
+          validReferralCount: 0,
+          totalReferralCount: 0,
+          referredBy: null,
+          referrals: [],
+        });
+        return;
+      }
+
       const summary = await getUserReferralSummary(req.session!.sub);
       if (!summary) {
         res.status(404).json({ error: 'Foydalanuvchi topilmadi' });
@@ -600,7 +1055,79 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/referrals/apply', requireUser, async (req: AuthedRequest, res: Response) => {
+  app.get('/api/referrals/stats', requireUser, async (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
+    try {
+      const requestedUserId =
+        typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+      if (requestedUserId && requestedUserId !== req.session!.sub) {
+        res.status(403).json({ error: "Faqat o'z referal statistikangizni ko'rishingiz mumkin" });
+        return;
+      }
+
+      const parsePositiveInt = (val: unknown, fallback: number) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+      };
+
+      const rawOrder = String(req.query.invitationsOrder ?? 'asc').trim().toLowerCase();
+      const invitationsOrder: 'asc' | 'desc' = rawOrder === 'desc' ? 'desc' : 'asc';
+
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        res.json({
+          overview: {
+            totalInvited: 0,
+            registeredReferrals: 0,
+            qualifiedReferrals: 0,
+            totalRewardsEarned: 0,
+            pendingRewardsCount: 0,
+            pendingRewardsAmount: 0,
+            pendingSupported: false,
+            trackingNote: "Demo preview rejimida shaxsiy referal statistikasi bo'sh ko'rsatiladi.",
+          },
+          whoInvitedMe: null,
+          invitedFriends: { items: [], pagination: { page: 1, limit: 10, total: 0, totalPages: 1 } },
+          rewardHistory: {
+            totalEarned: 0,
+            items: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 1 },
+          },
+          invitationHistory: {
+            order: invitationsOrder,
+            items: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 1 },
+          },
+        });
+        return;
+      }
+
+      const stats = await getUserReferralStatistics(req.session!.sub, {
+        friendsPage: parsePositiveInt(req.query.friendsPage, 1),
+        friendsLimit: parsePositiveInt(req.query.friendsLimit, 10),
+        rewardsPage: parsePositiveInt(req.query.rewardsPage, 1),
+        rewardsLimit: parsePositiveInt(req.query.rewardsLimit, 10),
+        invitationsPage: parsePositiveInt(req.query.invitationsPage, 1),
+        invitationsLimit: parsePositiveInt(req.query.invitationsLimit, 10),
+        invitationsOrder,
+      });
+
+      if (!stats) {
+        res.status(404).json({ error: 'Foydalanuvchi topilmadi' });
+        return;
+      }
+
+      res.json(stats);
+    } catch (error: unknown) {
+      const msg =
+        error instanceof Error ? error.message : 'Referal statistikasini yuklashda xatolik';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/referrals/apply', requireVerifiedUser, async (req: AuthedRequest, res: Response) => {
     try {
       const body = (req.body ?? {}) as { referralCode?: unknown };
       const code = typeof body.referralCode === 'string' ? body.referralCode.trim() : '';
@@ -614,6 +1141,26 @@ export function createApiApp() {
         res.status(400).json({ error: result.error });
         return;
       }
+
+      void Promise.all([
+        getUserById(result.referrerUserId),
+        getUserById(req.session!.sub),
+      ])
+        .then(([referrer, referred]) => {
+          if (!referrer || !referred) return;
+          void notifyReferralRewardReceived({
+            referrerUser: referrer,
+            referredUserId: referred.id,
+            referredFirstName: referred.firstName,
+            rewardAmount: result.rewardAmount,
+          }).catch(() => {});
+          triggerBadgeCheckIfCrossed(
+            referrer.id,
+            referrer.balance - result.rewardAmount,
+            referrer.balance,
+          );
+        })
+        .catch(() => {});
 
       res.json({
         ok: true,
@@ -629,8 +1176,20 @@ export function createApiApp() {
   // --- SPONSOR CHANNELS: Active campaigns & real Telegram getChatMember verification ---
   app.get('/api/sponsors', requireUser, async (req: AuthedRequest, res: Response) => {
     try {
-      const channels = await listActiveSponsorChannelsForUser(req.session!.sub);
-      const user = await getUserById(req.session!.sub);
+      if (isIsolatedPreviewDemoSession(req.session)) {
+        const channels = await listActiveSponsorChannelsPublic();
+        const demoState = getDemoGameState(req.session!.demoSid!);
+        res.json({
+          channels,
+          balance: demoState.balance,
+          totalEarned: demoState.totalEarned,
+        });
+        return;
+      }
+      const [channels, user] = await Promise.all([
+        listActiveSponsorChannelsForUser(req.session!.sub),
+        getUserById(req.session!.sub),
+      ]);
       res.json({
         channels,
         balance: user?.balance ?? 0,
@@ -643,7 +1202,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/sponsors/:id/verify', requireUser, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/sponsors/:id/verify', requireVerifiedUser, async (req: AuthedRequest, res: Response) => {
     try {
       const channelId = String(req.params.id ?? '').trim();
       if (!channelId) {
@@ -667,6 +1226,13 @@ export function createApiApp() {
         return;
       }
 
+      if (result.rewardAmount > 0) {
+        triggerBadgeCheckIfCrossed(
+          req.session!.sub,
+          result.newBalance - result.rewardAmount,
+          result.newBalance,
+        );
+      }
       res.json(result);
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Obunani tekshirishda xatolik';
@@ -675,24 +1241,20 @@ export function createApiApp() {
   });
 
   // --- ADMIN AUTH: STRICTLY Telegram User ID 1011130669 ONLY ---
-  const adminAuthAttempts = new Map<string, { count: number; resetAt: number }>();
+  const adminAuthRateLimiter = createIpRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 15,
+  });
   const checkAdminRateLimit = (req: Request, res: Response): boolean => {
-    const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? 'local')
-      .split(',')[0]
-      .trim();
-    const now = Date.now();
-    const record = adminAuthAttempts.get(ip);
-    if (!record || record.resetAt <= now) {
-      adminAuthAttempts.set(ip, { count: 1, resetAt: now + 15 * 60_000 });
-      return true;
-    }
-    if (record.count >= 15) {
+    const ip = extractClientIp(req);
+    const result = adminAuthRateLimiter.consume(ip);
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSec));
       res.status(429).json({
         error: "Juda ko'p urinish. 15 daqiqadan so'ng qayta urinib ko'ring",
       });
       return false;
     }
-    record.count += 1;
     return true;
   };
 
@@ -821,6 +1383,131 @@ export function createApiApp() {
     },
   );
 
+  // --- ADMIN: Simple Statistics (Telegram Admin ID 1011130669 ONLY) ---
+  app.get('/api/admin/statistics', requireAdmin, async (_req: AuthedRequest, res: Response) => {
+    try {
+      const statistics = await getAdminStatistics();
+      res.json(statistics);
+    } catch (error: unknown) {
+      console.error(
+        'Admin statistics endpoint failed:',
+        error instanceof Error ? error.message : 'unknown',
+      );
+      res.status(500).json({ error: "Statistika ma'lumotlarini yuklashda xatolik yuz berdi" });
+    }
+  });
+
+  // --- ADMIN: Notifications Management (Telegram Admin ID 1011130669 ONLY) ---
+  app.get(
+    '/api/admin/notifications/overview',
+    requireAdmin,
+    async (_req: AuthedRequest, res: Response) => {
+      try {
+        const overview = await getAdminNotificationsOverview();
+        res.json(overview);
+      } catch (error: unknown) {
+        console.error(
+          'Admin notifications overview failed:',
+          error instanceof Error ? error.message : 'unknown',
+        );
+        res.status(500).json({ error: "Bildirishnomalar ma'lumotlarini yuklashda xatolik" });
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/notifications/recipients',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const q = typeof req.query.q === 'string' ? req.query.q : '';
+        const rawLimit = Number(req.query.limit ?? 40);
+        const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.floor(rawLimit)), 100) : 40;
+        const result = await searchEligibleNotificationRecipients(q, limit);
+        res.json(result);
+      } catch (error: unknown) {
+        console.error(
+          'Admin notifications recipients search failed:',
+          error instanceof Error ? error.message : 'unknown',
+        );
+        res.status(500).json({ error: "Foydalanuvchilarni qidirishda xatolik" });
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/notifications/:id',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const campaignId = String(req.params.id ?? '').trim();
+        const campaign = await getAdminNotificationCampaign(campaignId);
+        if (!campaign) {
+          res.status(404).json({ error: 'Bildirishnoma kampaniyasi topilmadi' });
+          return;
+        }
+        res.json({ campaign });
+      } catch (error: unknown) {
+        console.error(
+          'Admin notification campaign fetch failed:',
+          error instanceof Error ? error.message : 'unknown',
+        );
+        res.status(500).json({ error: "Yuborish holatini olishda xatolik" });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/notifications/send',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const body = (req.body ?? {}) as {
+          audience?: unknown;
+          recipientUserIds?: unknown;
+          title?: unknown;
+          message?: unknown;
+          includeOpenAppButton?: unknown;
+          idempotencyKey?: unknown;
+        };
+
+        const audience = body.audience === 'selected' ? 'selected' : 'all';
+        const recipientUserIds = Array.isArray(body.recipientUserIds)
+          ? body.recipientUserIds.map((id) => String(id).trim()).filter(Boolean)
+          : undefined;
+        const title = typeof body.title === 'string' ? body.title : null;
+        const message = typeof body.message === 'string' ? body.message : '';
+        const includeOpenAppButton = body.includeOpenAppButton !== false;
+        const idempotencyKey =
+          typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '';
+
+        const result = await createAndRunAdminBroadcast({
+          adminTelegramId: req.session!.telegramId || PRIMARY_ADMIN_TELEGRAM_ID,
+          adminActor: req.session!.sub,
+          audience,
+          recipientUserIds,
+          title,
+          message,
+          includeOpenAppButton,
+          idempotencyKey,
+        });
+
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+
+        res.status(result.duplicate ? 200 : 201).json(result);
+      } catch (error: unknown) {
+        console.error(
+          'Admin notification send failed:',
+          error instanceof Error ? error.message : 'unknown',
+        );
+        res.status(500).json({ error: 'Bildirishnoma yuborishda xatolik yuz berdi' });
+      }
+    },
+  );
+
   // --- ADMIN: Fake-User Audit, Review, Suspension, Confirmed Removal & Audit Logs ---
   app.get('/api/admin/overview', requireAdmin, async (_req: AuthedRequest, res: Response) => {
     try {
@@ -898,6 +1585,10 @@ export function createApiApp() {
             totalTaps: u.totalTaps,
             status: u.status,
             riskScore: u.riskScore,
+            riskLevel: computeRiskLevel(u.riskScore),
+            reviewStatus: u.fraudReviewStatus,
+            detectedAt: u.fraudDetectedAt ? u.fraudDetectedAt.toISOString() : null,
+            rewardRestriction: getActiveRewardRestriction(u),
             flagReasons: parsedReasons,
             totalReferrals: stats.total,
             creditedReferrals: stats.credited,
@@ -945,24 +1636,12 @@ export function createApiApp() {
     requireAdmin,
     async (req: AuthedRequest, res: Response) => {
       try {
-        const userId = String(req.params.id ?? '');
-        const user = await getUserById(userId);
-        if (!user || user.status === 'removed') {
-          res.status(404).json({ error: 'Foydalanuvchi topilmadi' });
+        const userId = String(req.params.id ?? '').trim();
+        const result = await dismissFraudCase(userId, req.session!.sub);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
           return;
         }
-
-        await db
-          .update(users)
-          .set({ status: 'active', flagReasons: '[]', riskScore: 0 })
-          .where(eq(users.id, user.id));
-
-        await logAdminAction(req.session!.sub, 'USER_DISMISSED', user.id, {
-          firstName: user.firstName,
-          previousStatus: user.status,
-          preservedBalance: user.balance,
-        });
-
         res.json({ ok: true });
       } catch (error: unknown) {
         const msg = error instanceof Error ? error.message : 'Amalda xatolik';
@@ -1099,6 +1778,126 @@ export function createApiApp() {
       res.status(500).json({ error: msg });
     }
   });
+
+  // --- ADMIN ANTI-FRAUD & SUSPICIOUS ACTIVITY PANEL (Telegram ID 1011130669 ONLY) ---
+  app.get('/api/admin/fraud/cases', requireAdmin, async (_req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    try {
+      const overview = await getAdminFraudCasesOverview();
+      res.json(overview);
+    } catch (error: unknown) {
+      const msg =
+        error instanceof Error ? error.message : "Anti-fraud holatlarini yuklashda xatolik";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/admin/fraud/cases/:userId/review',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const userId = String(req.params.userId ?? '').trim();
+        const body = (req.body ?? {}) as { note?: unknown };
+        const note = typeof body.note === 'string' ? body.note : undefined;
+        const result = await markFraudCaseReviewed(userId, req.session!.sub, note);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : "Ko'rib chiqishni saqlashda xatolik";
+        res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/fraud/cases/:userId/dismiss',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const userId = String(req.params.userId ?? '').trim();
+        const body = (req.body ?? {}) as { note?: unknown };
+        const note = typeof body.note === 'string' ? body.note : undefined;
+        const result = await dismissFraudCase(userId, req.session!.sub, note);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : 'Soxta signalni bekor qilishda xatolik';
+        res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/fraud/cases/:userId/restrict',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const userId = String(req.params.userId ?? '').trim();
+        const body = (req.body ?? {}) as {
+          confirmed?: unknown;
+          reason?: unknown;
+          durationHours?: unknown;
+        };
+        if (body.confirmed !== true) {
+          res.status(400).json({
+            error: "Vaqtincha mukofot cheklovini qo'llash uchun aniq tasdiqlash talab qilinadi",
+          });
+          return;
+        }
+        const reason = typeof body.reason === 'string' ? body.reason : '';
+        const durationHours = Number(body.durationHours ?? 24);
+        const result = await applyTemporaryRewardRestriction({
+          userId,
+          adminActor: req.session!.sub,
+          reason,
+          durationHours,
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true, restrictedUntil: result.restrictedUntil });
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : "Cheklov qo'llashda xatolik";
+        res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/fraud/cases/:userId/restore',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const userId = String(req.params.userId ?? '').trim();
+        const body = (req.body ?? {}) as { confirmed?: unknown; note?: unknown };
+        if (body.confirmed !== true) {
+          res.status(400).json({
+            error: 'Ruxsatni tiklash uchun tasdiqlash talab qilinadi',
+          });
+          return;
+        }
+        const note = typeof body.note === 'string' ? body.note : undefined;
+        const result = await restoreFraudRestrictedAccess(userId, req.session!.sub, note);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : 'Ruxsatni tiklashda xatolik';
+        res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   // --- ADMIN: Sponsor Channels Management (STRICTLY Telegram User ID 1011130669 ONLY) ---
   app.get('/api/admin/sponsors', requireAdmin, async (_req: AuthedRequest, res: Response) => {
@@ -1315,10 +2114,22 @@ export function createApiApp() {
         rewardAmount: Number(body.rewardAmount),
         targetUrl: typeof body.targetUrl === 'string' ? body.targetUrl : null,
         telegramTarget: typeof body.telegramTarget === 'string' ? body.telegramTarget : null,
+        verificationMethod:
+          typeof body.verificationMethod === 'string'
+            ? (body.verificationMethod as TaskVerificationMethod)
+            : undefined,
         targetTaps:
           body.targetTaps !== undefined && body.targetTaps !== null && body.targetTaps !== ''
             ? Number(body.targetTaps)
             : null,
+        targetReferrals:
+          body.targetReferrals !== undefined &&
+          body.targetReferrals !== null &&
+          body.targetReferrals !== ''
+            ? Number(body.targetReferrals)
+            : null,
+        verificationCode:
+          typeof body.verificationCode === 'string' ? body.verificationCode : null,
         displayOrder:
           body.displayOrder !== undefined && body.displayOrder !== ''
             ? Number(body.displayOrder)
@@ -1335,6 +2146,9 @@ export function createApiApp() {
         req.session!.telegramId || PRIMARY_ADMIN_TELEGRAM_ID,
         req.session!.sub,
       );
+      if (task.isActive && !task.isArchived) {
+        void notifyNewTaskAvailable({ task }).catch(() => {});
+      }
       res.status(201).json({ ok: true, task });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : "Vazifa qo'shishda xatolik";
@@ -1359,6 +2173,85 @@ export function createApiApp() {
       res.status(500).json({ error: msg });
     }
   });
+
+  app.get('/api/admin/tasks/claims', requireAdmin, async (req: AuthedRequest, res: Response) => {
+    try {
+      const taskId = typeof req.query.taskId === 'string' ? req.query.taskId.trim() : undefined;
+      const claims = await listTaskClaimsForAdmin(taskId);
+      res.json({ claims });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Vazifa mukofotlari tarixini yuklashda xatolik';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get(
+    '/api/admin/tasks/submissions',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : 'pending';
+        const statusFilter =
+          rawStatus === 'all' ||
+          rawStatus === 'pending' ||
+          rawStatus === 'approved' ||
+          rawStatus === 'rejected'
+            ? rawStatus
+            : 'pending';
+        const submissions = await listTaskSubmissionsForAdmin(statusFilter);
+        res.json({ submissions });
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : "Tasdiqlash so'rovlarini yuklashda xatolik";
+        res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/tasks/submissions/:id/approve',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const submissionId = String(req.params.id ?? '').trim();
+        const body = (req.body ?? {}) as { adminNote?: unknown };
+        const adminNote = typeof body.adminNote === 'string' ? body.adminNote : undefined;
+        const result = await approveTaskSubmission(submissionId, req.session!.sub, adminNote);
+        if (!result.ok) {
+          res.status(result.status).json({
+            error: result.error,
+            alreadyClaimed: result.alreadyClaimed ?? false,
+          });
+          return;
+        }
+        res.json(result);
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : "So'rovni tasdiqlashda xatolik";
+        res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/tasks/submissions/:id/reject',
+    requireAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const submissionId = String(req.params.id ?? '').trim();
+        const body = (req.body ?? {}) as { adminNote?: unknown };
+        const adminNote = typeof body.adminNote === 'string' ? body.adminNote : undefined;
+        const result = await rejectTaskSubmission(submissionId, req.session!.sub, adminNote);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json(result);
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : "So'rovni rad etishda xatolik";
+        res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   app.patch('/api/admin/tasks/:id', requireAdmin, async (req: AuthedRequest, res: Response) => {
     try {
@@ -1385,11 +2278,27 @@ export function createApiApp() {
               : typeof body.telegramTarget === 'string'
                 ? body.telegramTarget
                 : undefined,
+          verificationMethod:
+            typeof body.verificationMethod === 'string'
+              ? (body.verificationMethod as TaskVerificationMethod)
+              : undefined,
           targetTaps:
             body.targetTaps === null || body.targetTaps === ''
               ? null
               : body.targetTaps !== undefined
                 ? Number(body.targetTaps)
+                : undefined,
+          targetReferrals:
+            body.targetReferrals === null || body.targetReferrals === ''
+              ? null
+              : body.targetReferrals !== undefined
+                ? Number(body.targetReferrals)
+                : undefined,
+          verificationCode:
+            body.verificationCode === null
+              ? null
+              : typeof body.verificationCode === 'string'
+                ? body.verificationCode
                 : undefined,
           displayOrder:
             body.displayOrder !== undefined && body.displayOrder !== ''
@@ -1425,6 +2334,9 @@ export function createApiApp() {
         if (!result.ok) {
           res.status(result.status).json({ error: result.error });
           return;
+        }
+        if (body.isActive && result.task.isActive && !result.task.isArchived) {
+          void notifyNewTaskAvailable({ task: result.task }).catch(() => {});
         }
         res.json({ ok: true, task: result.task });
       } catch (error: unknown) {
@@ -1601,6 +2513,12 @@ export class ErrorOverlay extends HTMLElement {}
       `TapUz server listening on http://0.0.0.0:${PORT} (mode: ${isProduction ? 'production' : 'development'}, Admin Telegram ID: ${PRIMARY_ADMIN_TELEGRAM_ID})`,
     );
 
+    // Periodic SKIP LOCKED cleanup of expired PostgreSQL tap_rate_windows rows (non-blocking)
+    const tapWindowCleanupTimer = setInterval(() => {
+      void cleanupExpiredTapRateWindows(500).catch(() => {});
+    }, 5 * 60 * 1000);
+    tapWindowCleanupTimer.unref();
+
     // Non-blocking webhook verification on production startup (only registers if URL differs)
     if (isProduction) {
       const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '';
@@ -1617,12 +2535,21 @@ export class ErrorOverlay extends HTMLElement {}
               console.warn(`Telegram webhook verification notice: ${res.error}`);
             }
           })
-          .catch(() => {
-            console.warn('Telegram webhook startup check skipped due to network error');
-          });
+            .catch(() => {
+              console.warn('Telegram webhook startup check skipped due to network error');
+            });
+
+          // Periodic automatic notifications in production ONLY (daily reward readiness & rank shifts)
+          // Never sends unsolicited messages in development/preview environments.
+          const runPeriodicAutoNotifications = () => {
+            void dispatchDailyRewardEligibilityNotifications().catch(() => {});
+            void checkAndNotifyLeaderboardRankChanges().catch(() => {});
+          };
+          const autoNotifTimer = setInterval(runPeriodicAutoNotifications, 30 * 60 * 1000);
+          autoNotifTimer.unref();
+        }
       }
-    }
-  });
+    });
 
   const shutdown = () => {
     httpServer.close(() => {

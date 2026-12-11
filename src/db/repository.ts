@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
-import { desc, eq, sql } from 'drizzle-orm';
-import { db, withDbRetry } from './index.ts';
+import { asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { db, withDbRetry, withTransactionDeadlockRetry } from './index.ts';
+import {
+  getServerPlayerLevel,
+  isRealVerifiedPlayerRecord,
+  SEEDED_DEMO_USER_IDS,
+  TEST_DEMO_USER_ID_PREFIXES,
+} from './leaderboard.ts';
 import {
   adminConfig,
   referrals,
@@ -8,6 +14,13 @@ import {
   users,
   type UserRecord,
 } from './schema.ts';
+import { recordCoinTransactionInTx } from './coinLedger.ts';
+import {
+  evaluateReferralFraudForReferrer,
+  formatRestrictionErrorMessage,
+  getActiveRewardRestriction,
+} from '../../server/antiFraud.ts';
+import { computeRegeneratedEnergy, syncUserEnergyOnly } from './gameEngine.ts';
 
 export const REFERRAL_BOT_USERNAME = 'tapcoin_app_bot';
 export const NEW_USER_STARTING_BALANCE = 2500;
@@ -94,14 +107,34 @@ export async function getOrCreateVerifiedTelegramUser(params: {
   firstName: string;
   isPremium: boolean;
   deviceFingerprint?: string | null;
-}): Promise<{ user: UserRecord; isNew: boolean }> {
+  syncEnergyOnLogin?: boolean;
+}): Promise<{ user: UserRecord; isNew: boolean; energyRegenerated: number }> {
   try {
     return await withDbRetry(async () => {
       const now = new Date();
-      const existing = await getUserByTelegramId(params.telegramId);
-      if (existing) {
-        // Preserve referralCode, balance, referralEarnings, referredByUserId untouched!
-        const updated = await db
+      const lockedExisting = await db.transaction(async (tx) => {
+        const rows = await tx
+          .select()
+          .from(users)
+          .where(eq(users.telegramId, params.telegramId))
+          .for('update')
+          .limit(1);
+        const existing = rows[0];
+        if (!existing) return null;
+
+        const energyCalc = params.syncEnergyOnLogin
+          ? computeRegeneratedEnergy({
+              energy: existing.energy,
+              maxEnergy: existing.maxEnergy,
+              rechargeRate: existing.rechargeRate,
+              energyUpdatedAt: existing.energyUpdatedAt,
+              now,
+            })
+          : null;
+
+        // Single atomic UPDATE combining profile/activity sync and offline energy regen
+        // Preserves referralCode, balance, referralEarnings, referredByUserId untouched!
+        const updated = await tx
           .update(users)
           .set({
             username: params.username ?? existing.username,
@@ -109,10 +142,25 @@ export async function getOrCreateVerifiedTelegramUser(params: {
             isPremium: params.isPremium,
             isTelegramVerified: true,
             lastActiveAt: now,
+            ...(energyCalc?.changed
+              ? {
+                  energy: energyCalc.energy,
+                  energyUpdatedAt: energyCalc.nextEnergyUpdatedAt,
+                }
+              : {}),
           })
           .where(eq(users.id, existing.id))
           .returning();
-        return { user: updated[0] ?? existing, isNew: false };
+
+        return {
+          user: updated[0] ?? existing,
+          isNew: false as const,
+          energyRegenerated: energyCalc?.regenerated ?? 0,
+        };
+      });
+
+      if (lockedExisting) {
+        return lockedExisting;
       }
 
       // Pick a collision-free deterministic code derived from verified telegramId
@@ -167,11 +215,12 @@ export async function getOrCreateVerifiedTelegramUser(params: {
           .returning();
 
         if (inserted.length > 0) {
+          const claimId = `clm_${crypto.randomBytes(6).toString('hex')}`;
           // Record one-time starting bonus in reward_claims (unique index guarantees single grant)
           await tx
             .insert(rewardClaims)
             .values({
-              id: `clm_${crypto.randomBytes(6).toString('hex')}`,
+              id: claimId,
               userId: inserted[0].id,
               claimType: 'starting_bonus',
               claimKey: 'welcome_2500',
@@ -180,13 +229,26 @@ export async function getOrCreateVerifiedTelegramUser(params: {
               createdAt: now,
             })
             .onConflictDoNothing();
+          await recordCoinTransactionInTx(tx, {
+            userId: inserted[0].id,
+            txType: 'income',
+            category: 'adjustment',
+            amount: NEW_USER_STARTING_BALANCE,
+            balanceAfter: NEW_USER_STARTING_BALANCE,
+            description: "Yangi o'yinchi boshlang'ich bonusi",
+            reason: "Ro'yxatdan o'tish bonusi",
+            sourceTable: 'reward_claims',
+            sourceId: claimId,
+            idempotencyKey: 'starting_bonus:welcome_2500',
+            createdAt: now,
+          });
           return inserted[0];
         }
         return null;
       });
 
       if (created) {
-        return { user: created, isNew: true };
+        return { user: created, isNew: true, energyRegenerated: 0 };
       }
 
       // Concurrent creation race resolved: fetch persisted record without re-granting starting bonus
@@ -194,7 +256,13 @@ export async function getOrCreateVerifiedTelegramUser(params: {
       if (!raced) {
         throw new Error("Foydalanuvchi yozuvini yaratib bo'lmadi");
       }
-      return { user: raced, isNew: false };
+      if (params.syncEnergyOnLogin) {
+        const synced = await syncUserEnergyOnly(raced.id, now);
+        if (synced) {
+          return { user: synced.user, isNew: false, energyRegenerated: synced.regenerated };
+        }
+      }
+      return { user: raced, isNew: false, energyRegenerated: 0 };
     }, 'getOrCreateVerifiedTelegramUser');
   } catch (error) {
     console.error('Database query failed (getOrCreateVerifiedTelegramUser):', error);
@@ -272,10 +340,11 @@ export async function getOrCreateFirebaseUser(params: {
           .returning();
 
         if (inserted.length > 0) {
+          const claimId = `clm_${crypto.randomBytes(6).toString('hex')}`;
           await tx
             .insert(rewardClaims)
             .values({
-              id: `clm_${crypto.randomBytes(6).toString('hex')}`,
+              id: claimId,
               userId: inserted[0].id,
               claimType: 'starting_bonus',
               claimKey: 'welcome_2500',
@@ -284,6 +353,19 @@ export async function getOrCreateFirebaseUser(params: {
               createdAt: now,
             })
             .onConflictDoNothing();
+          await recordCoinTransactionInTx(tx, {
+            userId: inserted[0].id,
+            txType: 'income',
+            category: 'adjustment',
+            amount: NEW_USER_STARTING_BALANCE,
+            balanceAfter: NEW_USER_STARTING_BALANCE,
+            description: "Yangi o'yinchi boshlang'ich bonusi",
+            reason: "Ro'yxatdan o'tish bonusi",
+            sourceTable: 'reward_claims',
+            sourceId: claimId,
+            idempotencyKey: 'starting_bonus:welcome_2500',
+            createdAt: now,
+          });
           return inserted[0];
         }
         return null;
@@ -312,122 +394,297 @@ export async function getOrCreateFirebaseUser(params: {
  * Shared by BOTH the Telegram Bot (/start <CODE>) AND the Mini App (/api/auth/telegram & /api/referrals/apply).
  * Enforces: no self-referral, no duplicate rewards, verified accounts only, server-only reward calculation.
  */
+const MAX_REFERRAL_CHAIN_DEPTH = 500;
+
 export async function assignReferralAtomically(
   referredUserId: string,
   rawCode: string,
-): Promise<{ ok: true; referrerName: string; referrerTelegramId: string | null; rewardAmount: number } | { ok: false; error: string }> {
+): Promise<
+  | {
+      ok: true;
+      referrerUserId: string;
+      referrerName: string;
+      referrerTelegramId: string | null;
+      rewardAmount: number;
+    }
+  | { ok: false; error: string }
+> {
   const code = rawCode.trim().toUpperCase();
   if (!/^[A-Z0-9_-]{4,32}$/.test(code)) {
     return { ok: false, error: "Referal kodi formati noto'g'ri" };
   }
 
+  const isPgUniqueViolation = (err: unknown): boolean => {
+    if (!err || typeof err !== 'object') return false;
+    const obj = err as { code?: unknown; cause?: unknown };
+    if (obj.code === '23505') return true;
+    return obj.cause ? isPgUniqueViolation(obj.cause) : false;
+  };
+
   try {
-    return await db.transaction(async (tx) => {
-      const userRows = await tx
-        .select()
-        .from(users)
-        .where(eq(users.id, referredUserId))
-        .limit(1);
-      const user = userRows[0];
+    const txResult = await withDbRetry(
+      () =>
+        withTransactionDeadlockRetry(async () => {
+          return await db.transaction(async (tx) => {
+            // 1. Lightweight indexed lookup (`code` is uppercase-normalized & all stored codes are uppercase)
+            const referrerLookup = await tx
+              .select({ id: users.id })
+              .from(users)
+              .where(eq(users.referralCode, code))
+              .limit(1);
+            const referrerId = referrerLookup[0]?.id;
 
-      if (!user || user.status !== 'active') {
-        return { ok: false as const, error: 'Hisob faol emas' };
-      }
-      if (!user.isTelegramVerified) {
-        return {
-          ok: false as const,
-          error: "Faqat tasdiqlangan Telegram foydalanuvchilari referal bog'lay oladi",
-        };
-      }
-      if (user.referredByUserId) {
-        return { ok: false as const, error: 'Siz allaqachon referal orqali biriktirilgansiz' };
-      }
+            if (!referrerId) {
+              return { ok: false as const, error: 'Bunday referal kodi topilmadi' };
+            }
+            if (referrerId === referredUserId) {
+              return {
+                ok: false as const,
+                error: "O'zingizning referal kodingizdan foydalanish mumkin emas",
+              };
+            }
 
-      const existingRef = await tx
-        .select({ id: referrals.id })
-        .from(referrals)
-        .where(eq(referrals.referredUserId, user.id))
-        .limit(1);
-      if (existingRef.length > 0) {
-        return { ok: false as const, error: 'Takroriy referal mukofoti taqiqlangan' };
-      }
+            // 2. Discover referrer's entire existing ancestor chain (bounded & cycle-safe)
+            const chainRes = await tx.execute(sql`
+              WITH RECURSIVE chain AS (
+                SELECT
+                  u.id,
+                  COALESCE(u.referred_by_user_id, r.referrer_user_id) AS parent_id,
+                  0 AS depth,
+                  ARRAY[u.id]::text[] AS path
+                FROM users u
+                LEFT JOIN referrals r ON r.referred_user_id = u.id
+                WHERE u.id = ${referrerId}
+                UNION ALL
+                SELECT
+                  u.id,
+                  COALESCE(u.referred_by_user_id, r.referrer_user_id) AS parent_id,
+                  c.depth + 1,
+                  c.path || u.id
+                FROM users u
+                LEFT JOIN referrals r ON r.referred_user_id = u.id
+                INNER JOIN chain c ON u.id = c.parent_id
+                WHERE c.parent_id IS NOT NULL
+                  AND NOT (u.id = ANY(c.path))
+                  AND c.depth < ${MAX_REFERRAL_CHAIN_DEPTH}
+              )
+              SELECT id FROM chain ORDER BY depth ASC
+            `);
 
-      const referrerRows = await tx
-        .select()
-        .from(users)
-        .where(sql`UPPER(${users.referralCode}) = ${code}`)
-        .limit(1);
-      const referrer = referrerRows[0];
+            const chainIds = chainRes.rows
+              .map((row) => String((row as { id?: unknown }).id ?? ''))
+              .filter(Boolean);
+            const initialLockIds = Array.from(new Set([referredUserId, referrerId, ...chainIds]));
 
-      if (!referrer) {
-        return { ok: false as const, error: 'Bunday referal kodi topilmadi' };
-      }
-      if (referrer.status !== 'active' || !referrer.isTelegramVerified) {
-        return { ok: false as const, error: 'Referal egasi faol yoki tasdiqlangan emas' };
-      }
+            // 3. Lock all discovered rows in a single deterministic ORDER BY id ASC query to prevent deadlocks and race cycles
+            const lockedRows = await tx
+              .select()
+              .from(users)
+              .where(inArray(users.id, initialLockIds))
+              .orderBy(asc(users.id))
+              .for('update');
 
-      // Strict self-referral prevention
-      if (
-        referrer.id === user.id ||
-        (referrer.telegramId && user.telegramId && referrer.telegramId === user.telegramId)
-      ) {
-        return {
-          ok: false as const,
-          error: "O'zingizning referal kodingizdan foydalanish mumkin emas",
-        };
-      }
+            const lockedMap = new Map<string, UserRecord>();
+            for (const row of lockedRows) {
+              lockedMap.set(row.id, row);
+            }
 
-      const rewardAmount = user.isPremium ? PREMIUM_REFERRAL_REWARD : STANDARD_REFERRAL_REWARD;
-      const now = new Date();
-      const refId = `ref_${crypto.randomBytes(6).toString('hex')}`;
-      const claimId = `clm_${crypto.randomBytes(6).toString('hex')}`;
+            const user = lockedMap.get(referredUserId);
+            const referrer = lockedMap.get(referrerId);
 
-      await tx.insert(referrals).values({
-        id: refId,
-        referrerUserId: referrer.id,
-        referredUserId: user.id,
-        referralCodeUsed: referrer.referralCode,
-        rewardAmount,
-        rewardStatus: 'credited',
-        createdAt: now,
-        creditedAt: now,
-        revokedAt: null,
-      });
+            if (!user || (user.status !== 'active' && user.status !== 'flagged')) {
+              return { ok: false as const, error: 'Hisob faol emas' };
+            }
+            const userRestriction = getActiveRewardRestriction(user);
+            if (userRestriction) {
+              return { ok: false as const, error: formatRestrictionErrorMessage(userRestriction) };
+            }
+            if (!user.isTelegramVerified) {
+              return {
+                ok: false as const,
+                error: "Faqat tasdiqlangan Telegram foydalanuvchilari referal bog'lay oladi",
+              };
+            }
+            if (user.referredByUserId) {
+              return { ok: false as const, error: 'Siz allaqachon referal orqali biriktirilgansiz' };
+            }
 
-      await tx.insert(rewardClaims).values({
-        id: claimId,
-        userId: referrer.id,
-        claimType: 'referral_bonus',
-        claimKey: `referral:${user.id}`,
-        amount: rewardAmount,
-        status: 'credited',
-        createdAt: now,
-      });
+            const existingRef = await tx
+              .select({ id: referrals.id })
+              .from(referrals)
+              .where(eq(referrals.referredUserId, user.id))
+              .limit(1);
+            if (existingRef.length > 0) {
+              return { ok: false as const, error: 'Takroriy referal mukofoti taqiqlangan' };
+            }
 
-      await tx
-        .update(users)
-        .set({ referredByUserId: referrer.id })
-        .where(eq(users.id, user.id));
+            if (
+              !referrer ||
+              (referrer.status !== 'active' && referrer.status !== 'flagged') ||
+              !referrer.isTelegramVerified
+            ) {
+              return { ok: false as const, error: 'Referal egasi faol yoki tasdiqlangan emas' };
+            }
+            const referrerRestriction = getActiveRewardRestriction(referrer);
+            if (referrerRestriction) {
+              return {
+                ok: false as const,
+                error:
+                  "Taklif qiluvchi hisobida mukofot olish vaqtincha cheklangan. Keyinroq qayta urinib ko'ring.",
+              };
+            }
 
-      await tx
-        .update(users)
-        .set({
-          balance: sql`${users.balance} + ${rewardAmount}`,
-          totalEarned: sql`${users.totalEarned} + ${rewardAmount}`,
-          referralEarnings: sql`${users.referralEarnings} + ${rewardAmount}`,
-        })
-        .where(eq(users.id, referrer.id));
+            // Strict self-referral prevention (same Telegram ID across records)
+            if (referrer.telegramId && user.telegramId && referrer.telegramId === user.telegramId) {
+              return {
+                ok: false as const,
+                error: "O'zingizning referal kodingizdan foydalanish mumkin emas",
+              };
+            }
 
-      return {
-        ok: true as const,
-        referrerName: referrer.firstName,
-        referrerTelegramId: referrer.telegramId,
-        rewardAmount,
-      };
-    });
+            // 4. Authoritative post-lock cycle verification along referrer -> ancestor chain
+            // Also catches chains that grew concurrently above the initial root while waiting for locks.
+            const visitedAncestors = new Set<string>();
+            let cursorId: string | null = referrer.id;
+            let hops = 0;
+
+            while (cursorId) {
+              if (cursorId === user.id) {
+                return {
+                  ok: false as const,
+                  error: "Referal zanjirida aylanma bog'lanish (cycle) yaratish taqiqlangan",
+                };
+              }
+              if (visitedAncestors.has(cursorId)) {
+                return {
+                  ok: false as const,
+                  error: "Referal zanjirida aylanma bog'lanish aniqlandi",
+                };
+              }
+              if (hops >= MAX_REFERRAL_CHAIN_DEPTH) {
+                return {
+                  ok: false as const,
+                  error: "Referal zanjiri maksimal chuqurlikdan oshib ketdi",
+                };
+              }
+              visitedAncestors.add(cursorId);
+
+              let node = lockedMap.get(cursorId);
+              if (!node) {
+                const extraRows = await tx
+                  .select()
+                  .from(users)
+                  .where(eq(users.id, cursorId))
+                  .for('update')
+                  .limit(1);
+                node = extraRows[0];
+                if (node) {
+                  lockedMap.set(node.id, node);
+                }
+              }
+              if (!node) break;
+
+              let parentId: string | null = node.referredByUserId ?? null;
+              if (!parentId) {
+                const refFallback = await tx
+                  .select({ referrerUserId: referrals.referrerUserId })
+                  .from(referrals)
+                  .where(eq(referrals.referredUserId, node.id))
+                  .limit(1);
+                parentId = refFallback[0]?.referrerUserId ?? null;
+              }
+
+              cursorId = parentId;
+              hops += 1;
+            }
+
+            const rewardAmount = user.isPremium
+              ? PREMIUM_REFERRAL_REWARD
+              : STANDARD_REFERRAL_REWARD;
+            const now = new Date();
+            const refId = `ref_${crypto.randomBytes(6).toString('hex')}`;
+            const claimId = `clm_${crypto.randomBytes(6).toString('hex')}`;
+
+            await tx.insert(referrals).values({
+              id: refId,
+              referrerUserId: referrer.id,
+              referredUserId: user.id,
+              referralCodeUsed: referrer.referralCode,
+              rewardAmount,
+              rewardStatus: 'credited',
+              createdAt: now,
+              creditedAt: now,
+              revokedAt: null,
+            });
+
+            await tx.insert(rewardClaims).values({
+              id: claimId,
+              userId: referrer.id,
+              claimType: 'referral_bonus',
+              claimKey: `referral:${user.id}`,
+              amount: rewardAmount,
+              status: 'credited',
+              createdAt: now,
+            });
+
+            await tx
+              .update(users)
+              .set({ referredByUserId: referrer.id })
+              .where(eq(users.id, user.id));
+
+            const updatedReferrerRows = await tx
+              .update(users)
+              .set({
+                balance: sql`${users.balance} + ${rewardAmount}`,
+                totalEarned: sql`${users.totalEarned} + ${rewardAmount}`,
+                referralEarnings: sql`${users.referralEarnings} + ${rewardAmount}`,
+              })
+              .where(eq(users.id, referrer.id))
+              .returning({ balance: users.balance });
+
+            const newReferrerBalance =
+              updatedReferrerRows[0]?.balance ?? referrer.balance + rewardAmount;
+
+            await recordCoinTransactionInTx(tx, {
+              userId: referrer.id,
+              txType: 'income',
+              category: 'referral',
+              amount: rewardAmount,
+              balanceAfter: newReferrerBalance,
+              description: "Do'st taklif mukofoti",
+              reason: `${user.firstName} (${user.isPremium ? 'Telegram Premium' : "Tasdiqlangan do'st"})`,
+              sourceTable: 'reward_claims',
+              sourceId: claimId,
+              idempotencyKey: `referral:${user.id}`,
+              createdAt: now,
+            });
+
+            return {
+              ok: true as const,
+              referrerUserId: referrer.id,
+              referrerName: referrer.firstName,
+              referrerTelegramId: referrer.telegramId,
+              rewardAmount,
+            };
+          });
+        }, 'assignReferralAtomically'),
+      'assignReferralAtomically',
+    );
+
+    if (txResult.ok) {
+      await evaluateReferralFraudForReferrer(txResult.referrerUserId);
+    }
+
+    return txResult;
   } catch (error) {
     console.error('Database transaction failed (assignReferralAtomically):', error);
-    return { ok: false, error: "Referal bog'lashda takroriy urinish bloklandi" };
+    if (isPgUniqueViolation(error)) {
+      return { ok: false, error: "Referal bog'lashda takroriy urinish bloklandi" };
+    }
+    return {
+      ok: false,
+      error: "Referal bog'lashda vaqtinchalik server xatoligi yuz berdi. Qayta urinib ko'ring.",
+    };
   }
 }
 
@@ -445,9 +702,11 @@ export async function getUserReferralSummary(userId: string) {
         db
           .select({
             id: referrals.id,
+            referredUserId: referrals.referredUserId,
             rewardAmount: referrals.rewardAmount,
             rewardStatus: referrals.rewardStatus,
             createdAt: referrals.createdAt,
+            telegramId: users.telegramId,
             firstName: users.firstName,
             username: users.username,
             isPremium: users.isPremium,
@@ -462,8 +721,44 @@ export async function getUserReferralSummary(userId: string) {
       'getUserReferralSummary',
     );
 
-    const validReferrals = rows.filter(
-      (r) => r.rewardStatus === 'credited' && r.userStatus === 'active',
+    const seenReferredIds = new Set<string>();
+    const seenTelegramIds = new Set<string>();
+    const cleanRegisteredReferrals: typeof rows = [];
+
+    for (const r of rows) {
+      // Strictly ignore self-referrals
+      if (
+        r.referredUserId === user.id ||
+        (user.telegramId && r.telegramId && r.telegramId.trim() === user.telegramId.trim())
+      ) {
+        continue;
+      }
+      // Strictly exclude seeded fake/diagnostic/test accounts
+      if (
+        SEEDED_DEMO_USER_IDS.has(r.referredUserId) ||
+        TEST_DEMO_USER_ID_PREFIXES.some((prefix) => r.referredUserId.startsWith(prefix))
+      ) {
+        continue;
+      }
+      // Deduplicate by referred user ID and verified Telegram ID
+      if (seenReferredIds.has(r.referredUserId)) continue;
+      const cleanTgId = r.telegramId ? r.telegramId.trim() : null;
+      if (cleanTgId && seenTelegramIds.has(cleanTgId)) continue;
+
+      seenReferredIds.add(r.referredUserId);
+      if (cleanTgId) seenTelegramIds.add(cleanTgId);
+      cleanRegisteredReferrals.push(r);
+    }
+
+    const validReferrals = cleanRegisteredReferrals.filter(
+      (r) =>
+        r.rewardStatus === 'credited' &&
+        isRealVerifiedPlayerRecord({
+          id: r.referredUserId,
+          status: r.userStatus,
+          isTelegramVerified: r.isTelegramVerified,
+          telegramId: r.telegramId,
+        }),
     );
 
     return {
@@ -474,7 +769,7 @@ export async function getUserReferralSummary(userId: string) {
       isAdmin: isAuthorizedAdminTelegramId(user.telegramId),
       referralEarnings: user.referralEarnings,
       validReferralCount: validReferrals.length,
-      totalReferralCount: rows.length,
+      totalReferralCount: cleanRegisteredReferrals.length,
       referredBy: referrer
         ? {
             name: referrer.firstName,
@@ -482,17 +777,32 @@ export async function getUserReferralSummary(userId: string) {
             code: referrer.referralCode,
           }
         : null,
-      referrals: rows.map((r) => ({
-        id: r.id,
-        name: r.firstName,
-        username: r.username ? `@${r.username}` : 'Foydalanuvchi',
-        isPremium: r.isPremium,
-        isTelegramVerified: r.isTelegramVerified,
-        rewardAmount: r.rewardAmount,
-        rewardStatus: r.rewardStatus as 'pending' | 'credited' | 'revoked' | 'blocked',
-        userStatus: r.userStatus as 'active' | 'flagged' | 'suspended' | 'removed',
-        createdAt: r.createdAt.toISOString(),
-      })),
+      referrals: cleanRegisteredReferrals.map((r) => {
+        const cleanUsername = r.username ? r.username.replace(/^@+/, '') : null;
+        const levelInfo = getServerPlayerLevel(r.balance);
+        const isVerifiedValid =
+          r.rewardStatus === 'credited' &&
+          isRealVerifiedPlayerRecord({
+            id: r.referredUserId,
+            status: r.userStatus,
+            isTelegramVerified: r.isTelegramVerified,
+            telegramId: r.telegramId,
+          });
+        return {
+          id: r.id,
+          name: r.firstName,
+          username: cleanUsername ? `@${cleanUsername}` : 'Username yo\'q',
+          level: levelInfo.level,
+          balance: r.balance,
+          isPremium: r.isPremium,
+          isTelegramVerified: r.isTelegramVerified,
+          isVerifiedValid,
+          rewardAmount: r.rewardAmount,
+          rewardStatus: r.rewardStatus as 'pending' | 'credited' | 'revoked' | 'blocked',
+          userStatus: r.userStatus as 'active' | 'flagged' | 'suspended' | 'removed',
+          createdAt: r.createdAt.toISOString(),
+        };
+      }),
     };
   } catch (error) {
     console.error('Database query failed (getUserReferralSummary):', error);

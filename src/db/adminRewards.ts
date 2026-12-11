@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, ilike, ne, or, sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, withDbRetry, withTransactionDeadlockRetry } from './index.ts';
 import {
   adminAuditLogs,
   adminUserRewards,
@@ -13,6 +13,7 @@ import {
   publishRewardAnnouncementToChannel,
   REWARD_ANNOUNCEMENT_CHANNEL,
 } from '../../server/telegramBot.ts';
+import { recordCoinTransactionInTx } from './coinLedger.ts';
 
 export const MIN_ADMIN_REWARD_AMOUNT = 1;
 export const MAX_ADMIN_REWARD_AMOUNT = 10_000_000;
@@ -231,44 +232,59 @@ export async function issueAdminUserReward(params: {
 
   try {
     // PHASE A: Single Atomic PostgreSQL Transaction (Balance + Reward Record + Ledger + Audit)
-    const txOutcome = await db.transaction(async (tx) => {
-      // Idempotency fast-path check inside transaction
-      const existingByRef = await tx
-        .select()
-        .from(adminUserRewards)
-        .where(eq(adminUserRewards.transactionRef, transactionRef))
-        .limit(1);
+    const txOutcome = await withDbRetry(
+      () =>
+        withTransactionDeadlockRetry(
+          () =>
+            db.transaction(async (tx) => {
+              // Lock recipient user row FIRST (global lock order) to serialize cleanly with concurrent rewards/taps
+              const recipientRows = await tx
+                .select()
+                .from(users)
+                .where(eq(users.id, recipientUserId))
+                .for('update')
+                .limit(1);
+              const recipient = recipientRows[0];
+              if (!recipient || recipient.status === 'removed') {
+                // Fallback idempotency lookup in case recipient was removed after reward existed
+                const existingByRef = await tx
+                  .select()
+                  .from(adminUserRewards)
+                  .where(eq(adminUserRewards.transactionRef, transactionRef))
+                  .limit(1);
+                if (existingByRef.length > 0) {
+                  const existingReward = existingByRef[0];
+                  return {
+                    status: 'duplicate' as const,
+                    reward: existingReward,
+                    recipientFirstName: recipient?.firstName ?? null,
+                    previousBalance: Math.max(0, (recipient?.balance ?? 0) - existingReward.amount),
+                    newBalance: recipient?.balance ?? existingReward.amount,
+                  };
+                }
+                return {
+                  status: 'not_found' as const,
+                  error: 'Tanlangan foydalanuvchi topilmadi yoki faol emas',
+                };
+              }
 
-      if (existingByRef.length > 0) {
-        const existingReward = existingByRef[0];
-        const existingUserRows = await tx
-          .select()
-          .from(users)
-          .where(eq(users.id, existingReward.recipientUserId))
-          .limit(1);
-        const existingUser = existingUserRows[0];
-        return {
-          status: 'duplicate' as const,
-          reward: existingReward,
-          recipientFirstName: existingUser?.firstName ?? null,
-          previousBalance: Math.max(0, (existingUser?.balance ?? 0) - existingReward.amount),
-          newBalance: existingUser?.balance ?? existingReward.amount,
-        };
-      }
+              // Idempotency fast-path check inside transaction
+              const existingByRef = await tx
+                .select()
+                .from(adminUserRewards)
+                .where(eq(adminUserRewards.transactionRef, transactionRef))
+                .limit(1);
 
-      // Load recipient user
-      const recipientRows = await tx
-        .select()
-        .from(users)
-        .where(eq(users.id, recipientUserId))
-        .limit(1);
-      const recipient = recipientRows[0];
-      if (!recipient || recipient.status === 'removed') {
-        return {
-          status: 'not_found' as const,
-          error: 'Tanlangan foydalanuvchi topilmadi yoki faol emas',
-        };
-      }
+              if (existingByRef.length > 0) {
+                const existingReward = existingByRef[0];
+                return {
+                  status: 'duplicate' as const,
+                  reward: existingReward,
+                  recipientFirstName: recipient.firstName,
+                  previousBalance: Math.max(0, recipient.balance - existingReward.amount),
+                  newBalance: recipient.balance,
+                };
+              }
 
       const now = new Date();
       const rewardId = `arw_${crypto.randomBytes(6).toString('hex')}`;
@@ -341,6 +357,20 @@ export async function issueAdminUserReward(params: {
         createdAt: now,
       });
 
+      await recordCoinTransactionInTx(tx, {
+        userId: recipient.id,
+        txType: 'income',
+        category: 'admin_reward',
+        amount: parsedAmount,
+        balanceAfter: newBalance,
+        description: 'Admin mukofoti',
+        reason,
+        sourceTable: 'reward_claims',
+        sourceId: claimId,
+        idempotencyKey: `admin_reward:${transactionRef}`,
+        createdAt: now,
+      });
+
       await tx.insert(adminAuditLogs).values({
         id: auditId,
         adminActor: params.adminActor,
@@ -360,14 +390,18 @@ export async function issueAdminUserReward(params: {
         createdAt: now,
       });
 
-      return {
-        status: 'credited' as const,
-        reward: insertedReward,
-        recipientFirstName: recipient.firstName,
-        previousBalance,
-        newBalance,
-      };
-    });
+              return {
+                status: 'credited' as const,
+                reward: insertedReward,
+                recipientFirstName: recipient.firstName,
+                previousBalance,
+                newBalance,
+              };
+            }),
+          'issueAdminUserReward',
+        ),
+      'issueAdminUserReward',
+    );
 
     if (txOutcome.status === 'not_found') {
       return { ok: false, status: 404, error: txOutcome.error };
